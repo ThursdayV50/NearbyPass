@@ -3,12 +3,8 @@
 // 常驻扫描 BLE 广播，维护每个设备的实时 RSSI（EMA 平滑 + 60 秒历史），
 // 并根据双阈值（解锁强度 / 锁屏强度）输出在场状态。
 //
-// 设备名解析优先级：用户别名 > 广播名（若不像随机串）> 系统蓝牙列表同源的缓存名
-// > 记住的名 > GATT Device Name(0x2A00) > "未知设备"。
-// 系统蓝牙列表显示的名字来自 bluetoothd 的名字缓存，CoreBluetooth 的
-// peripheral.name 就是这份缓存（实测与系统设置、system_profiler 完全一致）。
-// 很多 Android 设备（例如小米）广播的是随机串（NGMeCvX2Lpr6xumgxKmaOTmRY），
-// 这种广播名不能盖掉系统缓存名，否则列表里就只剩"未知设备"。
+// 名称优先使用手工别名、可读的广播名和系统为该 BLE 外设提供的名称。
+// 手动识别时，还可以从同一 BLE 外设读取名称，或用完整地址匹配一次经典蓝牙查询。
 import Foundation
 import CoreBluetooth
 
@@ -17,6 +13,8 @@ struct DeviceReading {
     let id: String                 // CBPeripheral.identifier.uuidString
     var name: String               // 广播里带来的名字（可能是随机串）
     var peripheralName: String?    // peripheral.name：bluetoothd 名字缓存，与系统蓝牙列表同源
+    var connectable = false
+    var classicAddresses: Set<String> = []
     var rawRSSI: Int               // 最近一次原始 RSSI
     var emaRSSI: Double            // 指数滑动平均
     var lastSeen: Date
@@ -81,6 +79,14 @@ final class PresenceMonitor: NSObject {
     private var gattReads: [String: Int] = [:]
     private var gattSvcPending: [String: Int] = [:]            // 正在连接读取
     private var nameFailed: Set<String> = []           // 读失败过的不再自动重试
+
+    let classicLookup = ClassicNameLookup()
+    private var searchTargets: Set<String>?
+    private var attemptedNames: Set<String> = []
+    private var activeSearchRead: String?
+    private var nameReadTimeout: DispatchWorkItem?
+    private(set) var nameSearchStatus: String?
+    var identifyingNames: Bool { searchTargets != nil }
 
     private(set) var bluetoothState: CBManagerState = .unknown
     private(set) var presence: PresenceState = .unknown
@@ -166,29 +172,90 @@ final class PresenceMonitor: NSObject {
     /// 名字是否是真正可读的名字（而不是占位）
     func hasRealName(_ id: String) -> Bool { !isUnknownName(id) }
 
-    /// 主动连上去读 GATT Device Name。只在需要时调用一次，读完立刻断开。
-    func requestRealName(_ id: String) {
-        guard bluetoothState == .poweredOn else { return }
-        guard gattNames[id] == nil, Settings.shared.alias(id) == nil else { return }
-        guard !resolving.contains(id), !nameFailed.contains(id) else { return }
-        // 同时只连一个：连接期间扫描会受影响，而且多数设备本来就不让随便连
-        guard resolving.isEmpty else { return }
-        guard let p = peripherals[id] else { return }
+    /// One finite pass, independent of the trust list and any presence thresholds.
+    func identifyNames() {
+        guard bluetoothState == .poweredOn, !identifyingNames else { return }
+        searchTargets = Set(devices.keys.filter(isUnknownName))
+        attemptedNames = []
+        nameSearchStatus = "正在通过经典蓝牙查询设备名称…"
+        classicLookup.start()
+    }
 
+    func stopIdentifyingNames() {
+        guard identifyingNames else { return }
+        searchTargets = nil
+        classicLookup.reset()
+        if let id = activeSearchRead {
+            endNameRead(id, cancelConnection: true)
+        }
+        activeSearchRead = nil
+        nameSearchStatus = nil
+    }
+
+    private func updateNameSearch() {
+        guard var targets = searchTargets else { return }
+        if classicLookup.isSearching {
+            targets.formUnion(devices.keys.filter(isUnknownName))
+            searchTargets = targets
+        }
+        for id in targets where isUnknownName(id) {
+            guard let device = devices[id] else { continue }
+            if let name = peripherals[id]?.name, Self.isHumanName(name) {
+                learn(id, name)
+            } else if let name = ClassicNameLookup.name(for: device.classicAddresses, in: classicLookup.devices) {
+                learn(id, name)
+            }
+        }
+        guard !classicLookup.isSearching, resolving.isEmpty else { return }
+        if let next = allDevices().first(where: {
+            targets.contains($0.id) && !attemptedNames.contains($0.id) && $0.connectable
+                && isFresh($0.id) && isUnknownName($0.id)
+        }) {
+            attemptedNames.insert(next.id)
+            nameSearchStatus = "正在读取 BLE 设备名称…"
+            requestRealName(next.id, forSetup: true)
+            return
+        }
+        let count = targets.filter { !isUnknownName($0) }.count
+        nameSearchStatus = "已补全 " + String(count) + " 个名称"
+        if targets.isEmpty {
+            nameSearchStatus = "当前列表没有待补全的名称"
+        } else if count == 0 && !classicLookup.devices.isEmpty {
+            nameSearchStatus = "经典蓝牙发现 " + String(classicLookup.devices.count) + " 台设备，尚未匹配到未知广播"
+        } else if count == 0 {
+            nameSearchStatus = classicLookup.status ?? "本轮未取得可用于未知广播的名称"
+        }
+        searchTargets = nil
+    }
+
+    func requestRealName(_ id: String, forSetup: Bool = false) {
+        guard bluetoothState == .poweredOn, gattNames[id] == nil, Settings.shared.alias(id) == nil,
+              resolving.isEmpty, forSetup || !nameFailed.contains(id),
+              let p = peripherals[id], p.state == .disconnected else { return }
         resolving.insert(id)
-        onUpdate?()
+        if forSetup { activeSearchRead = id }
         p.delegate = self
         central.connect(p, options: nil)
-
-        // 6 秒超时
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
-            guard let self = self, self.resolving.contains(id) else { return }
-            self.resolving.remove(id)
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.resolving.contains(id) else { return }
             self.nameFailed.insert(id)
-            self.central.cancelPeripheralConnection(p)
-            Log.debug("读取设备名超时: \(id.prefix(8))")
-            self.onUpdate?()
+            self.endNameRead(id, cancelConnection: true)
         }
+        nameReadTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
+        onUpdate?()
+    }
+
+    private func endNameRead(_ id: String, cancelConnection: Bool) {
+        guard resolving.remove(id) != nil else { return }
+        nameReadTimeout?.cancel()
+        nameReadTimeout = nil
+        gattReads[id] = nil
+        gattSvcPending[id] = nil
+        gattParts[id] = nil
+        activeSearchRead = nil
+        if cancelConnection, let peripheral = peripherals[id] { central.cancelPeripheralConnection(peripheral) }
+        onUpdate?()
     }
 
     // MARK: - 对外查询
@@ -255,6 +322,7 @@ final class PresenceMonitor: NSObject {
             }
             devices[id] = d
         }
+        updateNameSearch()
         recomputePresence()
 
         // 锁屏时每 15 秒打一次心跳，方便排查锁屏后蓝牙是否还在采样；
@@ -365,6 +433,8 @@ final class PresenceMonitor: NSObject {
 
     /// 清空设备表并重启扫描（设置界面上的「重新扫描」）
     func rescan() {
+        stopIdentifyingNames()
+        if let id = resolving.first { endNameRead(id, cancelConnection: true) }
         devices.removeAll()
         peripherals.removeAll()
         onUpdate?()
@@ -385,6 +455,8 @@ extension PresenceMonitor: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetoothState = central.state
         if central.state != .poweredOn {
+            stopIdentifyingNames()
+            if let id = resolving.first { endNameRead(id, cancelConnection: false) }
             BroadcastTest.shared.finish("Mac 蓝牙扫描中断")
         }
         switch central.state {
@@ -466,15 +538,22 @@ extension PresenceMonitor: CBCentralManagerDelegate {
             Log.debug("发现新设备 \(name) (\(id.prefix(8))) rssi=\(rssi)")
         }
 
+        if let flag = advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber {
+            devices[id]?.connectable = flag.boolValue
+        }
+        if let data = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+           let address = BluetoothNameIdentity.swiftPairAddress(data) {
+            devices[id]?.classicAddresses.insert(address)
+        }
+
         // 新设备出现可能立刻改变在场判定
         recomputePresence()
         onUpdate?()
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        // 不要只找 1800：Android / iOS 设备常常没有 GAP 服务，
-        // 但几乎都会暴露 Device Information (180A) 的 Model Number / Manufacturer。
-        peripheral.discoverServices(nil)
+        guard resolving.contains(peripheral.identifier.uuidString) else { return }
+        peripheral.discoverServices(nameServices(for: peripheral.identifier.uuidString))
     }
 
     func centralManager(
@@ -483,9 +562,8 @@ extension PresenceMonitor: CBCentralManagerDelegate {
         error: Error?
     ) {
         let id = peripheral.identifier.uuidString
-        resolving.remove(id)
         nameFailed.insert(id)
-        onUpdate?()
+        endNameRead(id, cancelConnection: false)
     }
 
     func centralManager(
@@ -494,7 +572,7 @@ extension PresenceMonitor: CBCentralManagerDelegate {
         error: Error?
     ) {
         let id = peripheral.identifier.uuidString
-        if resolving.remove(id) != nil { onUpdate?() }
+        endNameRead(id, cancelConnection: false)
     }
 }
 
@@ -502,22 +580,36 @@ extension PresenceMonitor: CBCentralManagerDelegate {
 
 extension PresenceMonitor: CBPeripheralDelegate {
 
-    private static let nameServices: Set<String> = ["1800", "180A", "180F"]
-    private static let nameChars: Set<String> = [
-        "2A00", "2A24", "2A25", "2A26", "2A27", "2A28", "2A29"
-    ]
+    private static let basicNameServices = ["1800", "180A"].map { CBUUID(string: $0) }
+
+    private func nameServices(for id: String) -> [CBUUID] {
+        if activeSearchRead == id { return Self.basicNameServices }
+        return Self.basicNameServices + [CBUUID(string: "180F")]
+    }
+
+    private func nameCharacteristics(for service: CBService, deviceID: String) -> [CBUUID] {
+        let ids: [String]
+        if activeSearchRead == deviceID {
+            ids = service.uuid == CBUUID(string: "1800") ? ["2A00"] : ["2A23"]
+        } else {
+            ids = ["2A00", "2A24", "2A25", "2A29"]
+        }
+        return ids.map { CBUUID(string: $0) }
+    }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         let id = peripheral.identifier.uuidString
-        let targets = (peripheral.services ?? []).filter {
-            Self.nameServices.contains($0.uuid.uuidString.uppercased())
-        }
+        guard resolving.contains(id) else { return }
+        let wantedServices = nameServices(for: id)
+        let targets = (peripheral.services ?? []).filter { wantedServices.contains($0.uuid) }
         guard !targets.isEmpty else {
             finishName(id, peripheral: peripheral)
             return
         }
         gattSvcPending[id] = targets.count
-        for s in targets { peripheral.discoverCharacteristics(nil, for: s) }
+        for service in targets {
+            peripheral.discoverCharacteristics(nameCharacteristics(for: service, deviceID: id), for: service)
+        }
     }
 
     func peripheral(
@@ -526,9 +618,10 @@ extension PresenceMonitor: CBPeripheralDelegate {
         error: Error?
     ) {
         let id = peripheral.identifier.uuidString
+        guard resolving.contains(id) else { return }
+        let wanted = nameCharacteristics(for: service, deviceID: id)
         for ch in service.characteristics ?? [] {
-            let u = ch.uuid.uuidString.uppercased()
-            guard Self.nameChars.contains(u), ch.properties.contains(.read) else { continue }
+            guard wanted.contains(ch.uuid), ch.properties.contains(.read) else { continue }
             gattReads[id, default: 0] += 1
             peripheral.readValue(for: ch)
         }
@@ -545,8 +638,12 @@ extension PresenceMonitor: CBPeripheralDelegate {
         error: Error?
     ) {
         let id = peripheral.identifier.uuidString
+        guard resolving.contains(id) else { return }
         let u = characteristic.uuid.uuidString.uppercased()
-        if let d = characteristic.value,
+        if error == nil, u == "2A23", characteristic.service?.uuid == CBUUID(string: "180A"),
+           let data = characteristic.value, let address = BluetoothNameIdentity.systemIDAddress(data) {
+            devices[id]?.classicAddresses.insert(address)
+        } else if error == nil, u != "2A23", let d = characteristic.value,
            let txt = String(data: d, encoding: .utf8)?
                .trimmingCharacters(in: .whitespacesAndNewlines),
            !txt.isEmpty {
@@ -554,37 +651,31 @@ extension PresenceMonitor: CBPeripheralDelegate {
         }
         let left = max(0, (gattReads[id] ?? 1) - 1)
         gattReads[id] = left
-        if left == 0 { finishName(id, peripheral: peripheral) }
+        if left == 0, gattSvcPending[id] == 0 { finishName(id, peripheral: peripheral) }
     }
 
     private func finishName(_ id: String, peripheral: CBPeripheral) {
         let parts = gattParts[id] ?? [:]
+        let setup = activeSearchRead == id
         var chosen: String?
-        if let n = parts["2A00"], n.count > 1 { chosen = n }
-        if chosen == nil {
-            var bits: [String] = []
-            if let m = parts["2A24"] { bits.append(m) }
-            if let mf = parts["2A29"] { bits.append(mf) }
-            if bits.isEmpty, let sn = parts["2A25"] { bits.append("SN " + sn) }
-            if !bits.isEmpty { chosen = bits.joined(separator: " · ") }
+        if setup, let device = devices[id] {
+            chosen = ClassicNameLookup.name(for: device.classicAddresses, in: classicLookup.devices)
+        }
+        if chosen == nil, let n = parts["2A00"], Self.isHumanName(n) { chosen = n }
+        if chosen == nil, let n = peripheral.name, Self.isHumanName(n) { chosen = n }
+        if chosen == nil && !setup {
+            let model = [parts["2A24"], parts["2A29"]].compactMap { $0 }.joined(separator: " · ")
+            if !model.isEmpty { chosen = model }
+            else if let sn = parts["2A25"] { chosen = "SN " + sn }
         }
         if let name = chosen {
             gattNames[id] = name
-            // 持久化：GATT 读到的型号名写入别名表，重启后不必再连一次。用户手动命名过的保持不动。
-            if Settings.shared.alias(id) == nil {
-                // 只放在内存里的 gattNames，不写进 Settings.alias ——
-                // 那是给用户手动命名用的，自动填充会盖住设备自己广播的名字。
-            }
+            if setup { learn(id, name) }
             Log.info("识别设备: \(name) (\(id.prefix(8)))")
         } else {
             nameFailed.insert(id)
             Log.debug("设备未暴露名称特征: \(id.prefix(8))")
         }
-        gattParts[id] = nil
-        gattReads[id] = nil
-        gattSvcPending[id] = nil
-        resolving.remove(id)
-        central.cancelPeripheralConnection(peripheral)
-        onUpdate?()
+        endNameRead(id, cancelConnection: true)
     }
 }

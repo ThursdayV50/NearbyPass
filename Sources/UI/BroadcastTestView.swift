@@ -184,13 +184,11 @@ struct BroadcastTestView: View {
             Button {
                 selectedClassicAddress = nil
                 test.useClassicName(nil)
-                if classic.isSearching {
-                    classic.reset()
-                } else {
-                    classic.start()
-                }
+                let monitor = PresenceMonitor.shared
+                if monitor.identifyingNames { monitor.stopIdentifyingNames() }
+                else { monitor.identifyNames() }
             } label: {
-                Label(classic.isSearching ? "停止查询" : "查经典蓝牙名称", systemImage: "magnifyingglass")
+                Label(PresenceMonitor.shared.identifyingNames ? "停止识别" : "识别设备名称", systemImage: "magnifyingglass")
             }
             if !classic.devices.isEmpty {
                 Picker("经典蓝牙设备", selection: Binding<String?>(
@@ -200,7 +198,7 @@ struct BroadcastTestView: View {
                         test.useClassicName(classic.devices.first { $0.id == address }?.name)
                     }
                 )) {
-                    Text("选择对照名称").tag(nil as String?)
+                    Text("手动对照（可选）").tag(nil as String?)
                     ForEach(classic.devices) { device in
                         Text(device.name + " · " + device.id.suffix(5)).tag(Optional(device.id))
                     }
@@ -211,7 +209,7 @@ struct BroadcastTestView: View {
         if let name = trial.classicName {
             Text("已查到「" + name + "」。确认对应条目后点下方 BLE 广播；无法确认时可直接结束并导出。")
                 .foregroundStyle(Theme.ink2)
-        } else if let status = classic.status {
+        } else if let status = PresenceMonitor.shared.nameSearchStatus ?? classic.status {
             Text(status).foregroundStyle(Theme.ink2)
         }
     }

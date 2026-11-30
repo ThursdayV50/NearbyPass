@@ -15,6 +15,11 @@ final class ClassicNameLookup: NSObject, ObservableObject, IOBluetoothDeviceInqu
     private var deadline: Timer?
     var isSearching: Bool { inquiry != nil }
 
+    static func name(for addresses: Set<String>, in devices: [Result]) -> String? {
+        guard addresses.count == 1, let address = addresses.first else { return nil }
+        return devices.first { $0.id == address }?.name
+    }
+
     func start() {
         guard inquiry == nil else { return }
         devices = []
@@ -56,8 +61,8 @@ final class ClassicNameLookup: NSObject, ObservableObject, IOBluetoothDeviceInqu
     private func record(_ device: IOBluetoothDevice) {
         guard let address = device.addressString, let name = device.name?.trimmingCharacters(in: .whitespacesAndNewlines),
               !name.isEmpty else { return }
-        let result = Result(id: address, name: name)
-        if let index = devices.firstIndex(where: { $0.id == address }) {
+        let result = Result(id: address.replacingOccurrences(of: ":", with: "-").uppercased(), name: name)
+        if let index = devices.firstIndex(where: { $0.id == result.id }) {
             devices[index] = result
         } else {
             devices.append(result)

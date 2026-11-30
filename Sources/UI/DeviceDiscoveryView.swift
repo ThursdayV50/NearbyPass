@@ -13,6 +13,11 @@ struct DeviceDiscoveryView: View {
         let devices = model.displayDevices
         VStack(spacing: 0) {
             toolbar
+            if let status = PresenceMonitor.shared.nameSearchStatus {
+                Text(status).font(Theme.text(11)).foregroundStyle(Theme.ink2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.bottom, 6)
+            }
             Rectangle().fill(Theme.hair).frame(height: 1)
 
             if devices.isEmpty {
@@ -61,6 +66,17 @@ struct DeviceDiscoveryView: View {
             }
 
             Spacer(minLength: 4)
+
+            let monitor = PresenceMonitor.shared
+            Button(monitor.identifyingNames ? "停止识别" : "识别设备名称") {
+                if monitor.identifyingNames { monitor.stopIdentifyingNames() }
+                else { monitor.identifyNames() }
+                model.refresh()
+            }
+            .buttonStyle(.borderless)
+            .font(Theme.text(11, .medium))
+            .disabled(!model.bluetoothOn)
+            .help("临时查询经典蓝牙名称，并补全能确认身份的 BLE 设备")
 
             Button { model.rescan() } label: {
                 Label("重新扫描", systemImage: "arrow.clockwise")

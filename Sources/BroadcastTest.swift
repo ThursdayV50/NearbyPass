@@ -6,7 +6,7 @@ import CoreBluetooth
 final class BroadcastTest: ObservableObject {
     static let shared = BroadcastTest()
     private(set) var trial: BroadcastTrial?
-    let classicLookup = ClassicNameLookup()
+    var classicLookup: ClassicNameLookup { PresenceMonitor.shared.classicLookup }
     private var activity: NSObjectProtocol?
     var isRunning: Bool { trial?.isRunning == true }
     static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -25,7 +25,7 @@ final class BroadcastTest: ObservableObject {
         guard !AutoLockHandler.shared.busy, !AutoUnlockHandler.shared.busy,
               !AuthDialogHandler.shared.busy else { return "请等当前自动操作结束后再开始检测。" }
 
-        classicLookup.reset()
+        if !PresenceMonitor.shared.identifyingNames { classicLookup.reset() }
         ConfirmPanel.shared.close()
         objectWillChange.send()
         trial = BroadcastTrial(date: Date(), time: Self.now)
@@ -41,6 +41,7 @@ final class BroadcastTest: ObservableObject {
 
     func select(_ device: DeviceReading) {
         objectWillChange.send()
+        PresenceMonitor.shared.stopIdentifyingNames()
         classicLookup.reset()
         trial?.select(id: device.id, name: PresenceMonitor.shared.displayName(device.id), at: Self.now)
     }
@@ -58,6 +59,7 @@ final class BroadcastTest: ObservableObject {
     func finish(_ reason: String) {
         guard isRunning else { return }
         objectWillChange.send()
+        PresenceMonitor.shared.stopIdentifyingNames()
         classicLookup.reset()
         trial?.finish(reason, at: Self.now)
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
