@@ -42,6 +42,8 @@ struct BroadcastTrial {
     private(set) var segments: [Segment]
     private(set) var targetID: String?
     private(set) var classicName: String?
+    private(set) var usesClassic = false
+    var sampleName: String { usesClassic ? "可达记录" : "广播" }
     private(set) var targetName: String?
     private(set) var finishReason: String?
     var current: Segment { segments[segments.count - 1] }
@@ -59,8 +61,10 @@ struct BroadcastTrial {
 
     var displayName: String? { classicName ?? targetName }
 
-    mutating func select(id: String, name: String, at time: TimeInterval) {
+    mutating func select(id: String, name: String, classic: Bool = false, at time: TimeInterval) {
         guard isRunning, current.phase == .discovery else { return }
+        usesClassic = classic
+        if classic { classicName = nil }
         targetID = id
         targetName = name
         transition(to: .awake, at: time)
@@ -106,6 +110,10 @@ struct BroadcastTrial {
             "结束原因　" + (finishReason ?? "检测中"), "",
             "时间相对检测开始。息屏、离开和回到桌边由测试者标记。"
         ]
+        if usesClassic {
+            lines.append("检测方式　经典蓝牙。每约 30 秒查找一次；已有连接时每秒检查连接状态。")
+            lines.append("可达记录来自本次发现或有效连接。息屏后手机可能停止被发现，回桌时间含轮询等待。")
+        }
         if let classicName {
             lines.append("经典蓝牙查询名称　" + classicName)
             if let targetID {
@@ -120,21 +128,21 @@ struct BroadcastTrial {
             let offset = Self.seconds(segment.start - segments[0].start)
             lines.append("\n+\(offset)　\(segment.phase.rawValue)（\(duration)）")
             guard segment.phase != .discovery else { continue }
-            lines.append("收到目标广播　\(segment.count) 次")
+            lines.append("收到目标\(sampleName)　\(segment.count) 次")
             if segment.phase == .screenOff {
-                lines.append("最长连续未收到广播　" + Self.seconds(segment.longestSilence(at: end)))
+                lines.append("最长连续未收到\(sampleName)　" + Self.seconds(segment.longestSilence(at: end)))
             }
             if segment.phase == .returned {
                 let away = segments[index - 1]
                 let quiet = segment.start - (away.last ?? away.start)
-                lines.append("离开阶段截至回桌标记连续无广播　" + Self.seconds(quiet))
+                lines.append("离开阶段截至回桌标记连续无\(sampleName)　" + Self.seconds(quiet))
                 if away.longestSilence(at: segment.start) < 60 {
-                    lines.append("离开阶段未观察到连续 60 秒的中断，本轮只反映标记后的广播间隔。")
+                    lines.append("离开阶段未观察到连续 60 秒的中断，本轮只反映标记后的\(sampleName)间隔。")
                 }
                 if let first = segment.first {
-                    lines.append("回桌标记后首次收到同一设备广播　" + Self.seconds(first - segment.start))
+                    lines.append("回桌标记后首次收到同一设备\(sampleName)　" + Self.seconds(first - segment.start))
                 } else {
-                    lines.append("截至本轮结束仍未收到同一设备广播，已等待 " + duration)
+                    lines.append("截至本轮结束仍未收到同一设备\(sampleName)，已等待 " + duration)
                 }
             }
         }

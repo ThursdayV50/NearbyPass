@@ -208,7 +208,7 @@ struct FieldPane: View {
     @ObservedObject var m = AppModel.shared
 
     private var primary: DeviceVM? {
-        m.devices.first(where: { $0.primary }) ?? m.devices.first(where: { $0.trusted })
+        m.devices.first(where: { $0.primary }) ?? m.devices.first(where: { $0.trusted && !$0.isClassic })
     }
 
     private var shownRSSI: Int? {

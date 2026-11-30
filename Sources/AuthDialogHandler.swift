@@ -95,7 +95,7 @@ final class AuthDialogHandler {
         let settings = Settings.shared
         return settings.authFillEnabled && !settings.automationPaused && AX.isTrusted
             && SessionMonitor.shared.state == .unlocked
-            && PresenceMonitor.shared.presence == .present
+            && PresenceMonitor.shared.blePresence == .present
     }
 
     private func tick() {

@@ -130,7 +130,7 @@ final class Settings {
         set { d.set(newValue, forKey: K.wearableOnly) }
     }
 
-    /// 信任设备（CBPeripheral.identifier.uuidString）—— 任一在场即视为"人在"
+    /// 信任设备（BLE UUID 或 classic: 加经典蓝牙地址）—— 任一在场即视为"人在"
     var trustedDeviceIDs: [String] {
         get { d.stringArray(forKey: K.trustedDeviceIDs) ?? [] }
         set { d.set(newValue, forKey: K.trustedDeviceIDs) }
@@ -192,13 +192,13 @@ final class Settings {
             if !list.contains(deviceID) { list.append(deviceID) }
         } else {
             list.removeAll { $0 == deviceID }
-            if primaryDeviceID == deviceID { primaryDeviceID = list.first }
+            if primaryDeviceID == deviceID { primaryDeviceID = list.first { !ClassicObservation.isClassic($0) } }
         }
         trustedDeviceIDs = list
     }
 
     var isConfigured: Bool {
-        !trustedDeviceIDs.isEmpty && primaryDeviceID != nil
+        !trustedDeviceIDs.isEmpty
     }
 
     /// 早期版本会把 GATT 读到的型号（如 "iPhone18,3 · Apple Inc."）自动写成别名，

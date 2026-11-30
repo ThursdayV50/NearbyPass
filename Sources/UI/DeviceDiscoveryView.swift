@@ -76,7 +76,7 @@ struct DeviceDiscoveryView: View {
             .buttonStyle(.borderless)
             .font(Theme.text(11, .medium))
             .disabled(!model.bluetoothOn)
-            .help("临时查询经典蓝牙名称，并补全能确认身份的 BLE 设备")
+            .help("查找可直接勾选的经典蓝牙设备，并补全可识别的 BLE 名称")
 
             Button { model.rescan() } label: {
                 Label("重新扫描", systemImage: "arrow.clockwise")
@@ -127,7 +127,7 @@ struct DeviceDiscoveryView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(device.trusted ? "取消信任 \(device.name)" : "信任 \(device.name)")
+            .accessibilityLabel((device.trusted ? "取消信任 " : "信任 ") + device.name + (device.isClassic ? "（经典蓝牙）" : ""))
             .help(device.trusted ? "从在场判断中移除" : "将这台设备加入在场判断")
 
             VStack(alignment: .leading, spacing: 2) {
@@ -137,7 +137,10 @@ struct DeviceDiscoveryView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .onTapGesture(count: 2) { onRename?(device) }
-                if device.resolving {
+                if device.isClassic {
+                    Text("经典蓝牙 · " + device.id.suffix(5))
+                        .font(Theme.text(10)).foregroundStyle(Theme.ink2)
+                } else if device.resolving {
                     Text("正在读取设备名称")
                         .font(Theme.text(10))
                         .foregroundStyle(Theme.ink2)
@@ -163,16 +166,25 @@ struct DeviceDiscoveryView: View {
                 .help("重命名")
             }
 
-            signalReading(device)
-
-            Button { model.setPrimary(device.id) } label: {
-                StarMark(on: device.primary)
-                    .frame(width: 40, height: rowHeight)
-                    .contentShape(Rectangle())
+            if device.isClassic {
+                Text(device.trusted ? (device.classicState ?? .pending).rawValue : "可选")
+                    .font(Theme.text(11, .medium))
+                    .foregroundStyle(device.classicState == .reachable ? Theme.signal : Theme.ink2)
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(Theme.ink2)
+                    .frame(width: 40)
+                    .help("经典蓝牙用于判断在场和离开锁屏。填密与自动解锁需要 BLE 信号。")
+            } else {
+                signalReading(device)
+                Button { model.setPrimary(device.id) } label: {
+                    StarMark(on: device.primary)
+                        .frame(width: 40, height: rowHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(device.primary ? "\(device.name) 是主设备" : "将 \(device.name) 设为主设备")
+                .help(device.primary ? "这台设备可以触发自动解锁" : "设为触发自动解锁的主设备")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(device.primary ? "\(device.name) 是主设备" : "将 \(device.name) 设为主设备")
-            .help(device.primary ? "这台设备可以触发自动解锁" : "设为触发自动解锁的主设备")
         }
         .padding(.horizontal, 4)
         .background(device.primary ? Theme.signalSoft.opacity(0.35) : Color.clear)

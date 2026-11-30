@@ -46,8 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PresenceMonitor.shared.onUpdate = { [weak self] in
             self?.refreshStatus()
         }
-        PresenceMonitor.shared.onPresenceChange = { [weak self] state in
-            LockReasonTracker.shared.onPresenceChange(state)
+        PresenceMonitor.shared.onBLEPresenceChange = LockReasonTracker.shared.onPresenceChange
+        PresenceMonitor.shared.onPresenceChange = { [weak self] _ in
             self?.refreshStatus()
         }
 
@@ -56,13 +56,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         SessionMonitor.shared.onLock = {
             LockReasonTracker.shared.evaluateOnLock(
-                nowPresence: PresenceMonitor.shared.presence
+                nowPresence: PresenceMonitor.shared.blePresence
             )
             AutoUnlockHandler.shared.onSessionLocked()
         }
         SessionMonitor.shared.start()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(endTestBeforeSleep(_:)),
             name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake(_:)),
+            name: NSWorkspace.didWakeNotification, object: nil)
 
         AutoLockHandler.shared.start()
         AutoUnlockHandler.shared.start()
@@ -111,7 +113,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func endTestBeforeSleep(_ notification: Notification) {
+        PresenceMonitor.shared.setClassicSleeping(true)
         BroadcastTest.shared.finish("Mac 进入睡眠")
+    }
+
+    @objc private func didWake(_ notification: Notification) {
+        PresenceMonitor.shared.setClassicSleeping(false)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -223,6 +230,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sessionItem.title = "会话：\(SessionMonitor.shared.state.rawValue)"
         if let r = p.bestTrustedRSSI() {
             rssiItem.title = "信号：\(r) dBm（解锁 ≥\(s.unlockThreshold) / 锁屏 ≤\(s.lockThreshold)）"
+        } else if s.trustedDeviceIDs.contains(where: ClassicObservation.isClassic) {
+            rssiItem.title = "经典蓝牙按可达性判断 · 当前无 BLE 强度读数"
         } else if s.isConfigured {
             rssiItem.title = "信号：无（信任设备当前无广播）"
         } else {

@@ -19,6 +19,8 @@ struct DeviceVM: Identifiable, Equatable {
     var unknownName: Bool
     var resolving: Bool
     var kind: DeviceKind = .unknown
+    var classicState: ClassicObservation.State?
+    var isClassic: Bool { ClassicObservation.isClassic(id) }
 
     var broadcastAgeText: String {
         let seconds = max(0, Int(age))
@@ -58,13 +60,14 @@ final class AppModel: ObservableObject {
             (d.primary ? 2 : 0) + (d.trusted ? 1 : 0)
         }
         for d in devices {
-            if let old = best[d.name] {
+            let key = d.isClassic ? d.id : "ble:" + d.name
+            if let old = best[key] {
                 let better = rank(d) > rank(old)
                     || (rank(d) == rank(old) && (d.rssi ?? -999) > (old.rssi ?? -999))
-                if better { best[d.name] = d }
+                if better { best[key] = d }
             } else {
-                best[d.name] = d
-                order.append(d.name)
+                best[key] = d
+                order.append(key)
             }
         }
         return order.compactMap { best[$0] }
@@ -147,7 +150,7 @@ final class AppModel: ObservableObject {
             history = Array(repeating: nil, count: 60)
         }
 
-        let all: [DeviceVM] = p.allDevices().map { d in
+        let ble: [DeviceVM] = p.allDevices().map { d in
             let age = Date().timeIntervalSince(d.lastSeen)
             let live = p.isFresh(d.id) ? d.rawRSSI : nil
             let shown: Int? = live ?? (age < p.staleThreshold ? Int(d.emaRSSI.rounded()) : nil)
@@ -164,6 +167,25 @@ final class AppModel: ObservableObject {
                 kind: p.kind(d.id)
             )
         }
+
+        var classics = p.classicLookup.devices
+        for id in s.trustedDeviceIDs where ClassicObservation.isClassic(id) {
+            let address = ClassicObservation.address(id)
+            if !classics.contains(where: { $0.id == address }) {
+                classics.append(.init(id: address, name: s.learnedName(id) ?? "经典蓝牙设备"))
+            }
+        }
+        let classicRows = classics.map { device in
+            let id = ClassicObservation.deviceID(device.id)
+            let observation = p.classicObservations[id]
+            return DeviceVM(id: id, name: s.alias(id) ?? device.name, rssi: nil,
+                            age: observation?.lastSeen.map { BroadcastTest.now - $0 } ?? 0,
+                            hasRecentBroadcast: false, trusted: s.isTrusted(id), primary: false,
+                            unknownName: false, resolving: false,
+                            kind: device.isPhone ? .wearable : DeviceClassifier.classify(name: device.name, serviceUUIDs: []),
+                            classicState: observation?.state(at: BroadcastTest.now))
+        }
+        let all = classicRows + ble
 
         // 只留随身设备；已勾选的和当前主设备无论何时都保留，
         // 否则一旦被过滤掉，用户就没有入口取消勾选了。
@@ -211,12 +233,20 @@ final class AppModel: ObservableObject {
         let s = Settings.shared
         let next = !s.isTrusted(id)
         s.setTrusted(id, next)
-        if next && s.primaryDeviceID == nil { s.primaryDeviceID = id }
-        if next { PresenceMonitor.shared.requestRealName(id) }
+        if ClassicObservation.isClassic(id) {
+            if next, let device = PresenceMonitor.shared.classicLookup.devices.first(where: {
+                $0.id == ClassicObservation.address(id)
+            }) { s.setLearnedName(id, device.name) }
+            PresenceMonitor.shared.syncClassicTargets()
+        } else if next {
+            if s.primaryDeviceID == nil { s.primaryDeviceID = id }
+            PresenceMonitor.shared.requestRealName(id)
+        }
         refresh()
     }
 
     func setPrimary(_ id: String) {
+        guard !ClassicObservation.isClassic(id) else { return }
         Settings.shared.primaryDeviceID = id
         if !Settings.shared.isTrusted(id) { Settings.shared.setTrusted(id, true) }
         refresh()

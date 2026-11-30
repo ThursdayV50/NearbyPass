@@ -25,7 +25,6 @@ final class BroadcastTest: ObservableObject {
         guard !AutoLockHandler.shared.busy, !AutoUnlockHandler.shared.busy,
               !AuthDialogHandler.shared.busy else { return "请等当前自动操作结束后再开始检测。" }
 
-        if !PresenceMonitor.shared.identifyingNames { classicLookup.reset() }
         ConfirmPanel.shared.close()
         objectWillChange.send()
         trial = BroadcastTrial(date: Date(), time: Self.now)
@@ -41,9 +40,16 @@ final class BroadcastTest: ObservableObject {
 
     func select(_ device: DeviceReading) {
         objectWillChange.send()
-        PresenceMonitor.shared.stopIdentifyingNames()
-        classicLookup.reset()
+        PresenceMonitor.shared.stopIdentifyingNames(keepClassicNames: true)
         trial?.select(id: device.id, name: PresenceMonitor.shared.displayName(device.id), at: Self.now)
+    }
+
+    func selectClassic(_ device: ClassicNameLookup.Result) {
+        guard isRunning, trial?.current.phase == .discovery else { return }
+        objectWillChange.send()
+        PresenceMonitor.shared.stopIdentifyingNames(keepClassicNames: true)
+        trial?.select(id: ClassicObservation.deviceID(device.id), name: device.name, classic: true, at: Self.now)
+        PresenceMonitor.shared.syncClassicTargets()
     }
 
     func mark(_ phase: BroadcastTrial.Phase) {
@@ -59,9 +65,9 @@ final class BroadcastTest: ObservableObject {
     func finish(_ reason: String) {
         guard isRunning else { return }
         objectWillChange.send()
-        PresenceMonitor.shared.stopIdentifyingNames()
-        classicLookup.reset()
+        PresenceMonitor.shared.stopIdentifyingNames(keepClassicNames: true)
         trial?.finish(reason, at: Self.now)
+        PresenceMonitor.shared.syncClassicTargets()
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
     }

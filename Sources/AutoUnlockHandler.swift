@@ -104,7 +104,7 @@ final class AutoUnlockHandler {
         /// presence 已经用 5dBm 迟滞带判过一轮，这里再要求"在场"是为了对齐两条判据：
         /// 迟滞带允许 ema 停在 [-65,-60) 仍算「离开」，而 F2 用的是取整后的 -60，
         /// 于是自动锁屏后可能立刻又被解开。要求 .present 后两条判据在同一时刻翻转。
-        guard PresenceMonitor.shared.presence == .present else {
+        guard PresenceMonitor.shared.blePresence == .present else {
             reset()
             return
         }

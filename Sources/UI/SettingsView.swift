@@ -233,7 +233,7 @@ struct SettingsView: View {
             }
 
             HStack {
-                Text("勾选设备用于在场判断，星标设备触发自动解锁。")
+                Text("勾选设备用于在场判断。填密与解锁需要 BLE 信号。")
                     .font(Theme.text(11))
                     .foregroundStyle(Theme.ink2)
                 Spacer()

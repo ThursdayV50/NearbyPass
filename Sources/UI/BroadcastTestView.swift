@@ -143,6 +143,11 @@ struct BroadcastTestView: View {
             .frame(height: 160)
         } else {
             Text(trial.displayName ?? "").font(Theme.text(13, .semibold)).lineLimit(2)
+            if trial.usesClassic, let id = trial.targetID {
+                let state = PresenceMonitor.shared.classicObservations[id]?.state(at: now) ?? .pending
+                Text("经典蓝牙 · " + state.rawValue + " · 约每 30 秒查找一次")
+                    .font(Theme.text(11)).foregroundStyle(Theme.ink2)
+            }
             HStack {
                 Text(segment.phase.rawValue)
                 Spacer()
@@ -152,27 +157,27 @@ struct BroadcastTestView: View {
             Divider()
             switch segment.phase {
             case .awake:
-                Text("亮屏基线已收到 \(segment.count) 次广播。按手机电源键息屏时，点下方按钮。")
+                Text("亮屏基线已收到 \(segment.count) 次\(trial.sampleName)。按手机电源键息屏时，点下方按钮。")
                 Button("手机已息屏") { test.mark(.screenOff) }
             case .screenOff:
-                Text("最长连续未收到广播　" + BroadcastTrial.seconds(segment.longestSilence(at: now)))
+                Text("最长连续未收到\(trial.sampleName)　" + BroadcastTrial.seconds(segment.longestSilence(at: now)))
                     .monospacedDigit()
                 Text("手机留在桌边息屏静置，建议至少 5 分钟。拿起手机出发时点下方按钮。")
                     .foregroundStyle(Theme.ink2)
                 Button("带手机离开") { test.mark(.away) }
             case .away:
-                Text("离开阶段已连续 " + BroadcastTrial.seconds(now - (segment.last ?? segment.start)) + " 没收到广播。")
+                Text("离开阶段已连续 " + BroadcastTrial.seconds(now - (segment.last ?? segment.start)) + " 没收到\(trial.sampleName)。")
                     .monospacedDigit()
-                Text("建议等到连续 60 秒没有广播，再带手机回来。回到桌边的那一刻点下方按钮。")
+                Text("建议等到连续 60 秒没有\(trial.sampleName)，再带手机回来。回到桌边的那一刻点下方按钮。")
                     .foregroundStyle(Theme.ink2)
                 Button("已回到桌边") { test.mark(.returned) }
             case .returned:
                 if let first = segment.first {
-                    Text("回桌后 " + BroadcastTrial.seconds(first - segment.start) + " 收到首个目标广播。")
+                    Text("回桌后 " + BroadcastTrial.seconds(first - segment.start) + " 收到首个目标\(trial.sampleName)。")
                         .monospacedDigit()
                     Button("再测一次往返") { test.mark(.away) }
                 } else {
-                    Text("正在等待这台手机的新广播。若一直收不到，可直接结束并导出等待时长。")
+                    Text("正在等待这台手机的新\(trial.sampleName)。若一直收不到，可直接结束并导出等待时长。")
                 }
             case .discovery: EmptyView()
             }
@@ -198,7 +203,7 @@ struct BroadcastTestView: View {
                         test.useClassicName(classic.devices.first { $0.id == address }?.name)
                     }
                 )) {
-                    Text("手动对照（可选）").tag(nil as String?)
+                    Text("选择经典蓝牙设备").tag(nil as String?)
                     ForEach(classic.devices) { device in
                         Text(device.name + " · " + device.id.suffix(5)).tag(Optional(device.id))
                     }
@@ -206,8 +211,9 @@ struct BroadcastTestView: View {
                 .labelsHidden()
             }
         }
-        if let name = trial.classicName {
-            Text("已查到「" + name + "」。确认对应条目后点下方 BLE 广播；无法确认时可直接结束并导出。")
+        if let address = selectedClassicAddress, let device = classic.devices.first(where: { $0.id == address }) {
+            Button("用经典蓝牙检测 " + device.name) { test.selectClassic(device) }
+            Text("也可以点下方已确认属于这台手机的 BLE 条目，单独测广播。")
                 .foregroundStyle(Theme.ink2)
         } else if let status = PresenceMonitor.shared.nameSearchStatus ?? classic.status {
             Text(status).foregroundStyle(Theme.ink2)
@@ -241,6 +247,7 @@ struct BroadcastTestView: View {
     }
 
     private func start() {
+        selectedClassicAddress = nil
         error = test.start()
         if error == nil { savedFile = nil }
     }

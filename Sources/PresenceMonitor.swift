@@ -7,6 +7,7 @@
 // 手动识别时，还可以从同一 BLE 外设读取名称，或用完整地址匹配一次经典蓝牙查询。
 import Foundation
 import CoreBluetooth
+import IOBluetooth
 
 /// 单个设备的实时读数
 struct DeviceReading {
@@ -81,6 +82,9 @@ final class PresenceMonitor: NSObject {
     private var nameFailed: Set<String> = []           // 读失败过的不再自动重试
 
     let classicLookup = ClassicNameLookup()
+    private(set) var classicObservations: [String: ClassicObservation] = [:]
+    private var nextInquiry: TimeInterval = 0
+    private var classicSleeping = false
     private var searchTargets: Set<String>?
     private var attemptedNames: Set<String> = []
     private var activeSearchRead: String?
@@ -89,6 +93,10 @@ final class PresenceMonitor: NSObject {
     var identifyingNames: Bool { searchTargets != nil }
 
     private(set) var bluetoothState: CBManagerState = .unknown
+    private(set) var blePresence: PresenceState = .unknown {
+        didSet { if oldValue != blePresence { onBLEPresenceChange?(blePresence) } }
+    }
+    var onBLEPresenceChange: ((PresenceState) -> Void)?
     private(set) var presence: PresenceState = .unknown
 
     /// 设备表或 RSSI 发生变化（主线程）
@@ -98,6 +106,14 @@ final class PresenceMonitor: NSObject {
 
     private override init() {
         super.init()
+        classicLookup.onResponse = { [weak self] id in self?.receiveClassic(id) }
+        classicLookup.onWatchEnd = { [weak self] missed, completed in
+            guard let self else { return }
+            for id in missed {
+                if completed { self.classicObservations[id]?.completeWithoutResponse(at: BroadcastTest.now) }
+                else { self.classicObservations[id]?.interrupt() }
+            }
+        }
         central = CBCentralManager(
             delegate: self,
             queue: nil,
@@ -181,10 +197,10 @@ final class PresenceMonitor: NSObject {
         classicLookup.start()
     }
 
-    func stopIdentifyingNames() {
+    func stopIdentifyingNames(keepClassicNames: Bool = false) {
         guard identifyingNames else { return }
         searchTargets = nil
-        classicLookup.reset()
+        classicLookup.reset(keepNames: keepClassicNames)
         if let id = activeSearchRead {
             endNameRead(id, cancelConnection: true)
         }
@@ -218,10 +234,10 @@ final class PresenceMonitor: NSObject {
         }
         let count = targets.filter { !isUnknownName($0) }.count
         nameSearchStatus = "已补全 " + String(count) + " 个名称"
-        if targets.isEmpty {
+        if targets.isEmpty && classicLookup.devices.isEmpty {
             nameSearchStatus = "当前列表没有待补全的名称"
         } else if count == 0 && !classicLookup.devices.isEmpty {
-            nameSearchStatus = "经典蓝牙发现 " + String(classicLookup.devices.count) + " 台设备，尚未匹配到未知广播"
+            nameSearchStatus = "经典蓝牙发现 " + String(classicLookup.devices.count) + " 台设备，可直接勾选经典蓝牙条目"
         } else if count == 0 {
             nameSearchStatus = classicLookup.status ?? "本轮未取得可用于未知广播的名称"
         }
@@ -302,6 +318,58 @@ final class PresenceMonitor: NSObject {
 
     var isConfigured: Bool { !Settings.shared.trustedDeviceIDs.isEmpty }
 
+    /// Only user-selected addresses (including the temporary trial target) are monitored.
+    func syncClassicTargets() {
+        var targets = Set(Settings.shared.trustedDeviceIDs.filter(ClassicObservation.isClassic))
+        if let trial = BroadcastTest.shared.trial, trial.isRunning,
+           let id = trial.targetID, ClassicObservation.isClassic(id) { targets.insert(id) }
+        guard Set(classicObservations.keys) != targets else { return }
+        classicLookup.stopWatching()
+        classicObservations = classicObservations.filter { targets.contains($0.key) }
+        for id in targets where classicObservations[id] == nil {
+            classicObservations[id] = ClassicObservation()
+        }
+        nextInquiry = 0
+    }
+
+    func setClassicSleeping(_ sleeping: Bool) {
+        classicSleeping = sleeping
+        clearClassicEvidence()
+    }
+
+    private func clearClassicEvidence() {
+        classicLookup.stopWatching()
+        classicObservations.removeAll()
+        nextInquiry = 0
+    }
+
+    private func receiveClassic(_ id: String) {
+        guard bluetoothState == .poweredOn, !classicSleeping, classicObservations[id] != nil else { return }
+        classicObservations[id]?.receive(at: BroadcastTest.now)
+        BroadcastTest.shared.receive(id: id)
+    }
+
+    private func sampleClassic() {
+        guard !classicSleeping, bluetoothState == .poweredOn else { return }
+        syncClassicTargets()
+        guard !classicObservations.isEmpty else { return }
+        var disconnected = Set<String>()
+        for id in Array(classicObservations.keys) {
+            let device = IOBluetoothDevice(addressString: ClassicObservation.address(id))
+            if device?.isConnected() == true {
+                classicLookup.noteConnected(id)
+                receiveClassic(id)
+            } else {
+                disconnected.insert(id)
+            }
+        }
+        let now = BroadcastTest.now
+        if !disconnected.isEmpty, now >= nextInquiry, !classicLookup.isBusy {
+            nextInquiry = now + ClassicObservation.interval
+            classicLookup.start(watching: disconnected)
+        }
+    }
+
     // MARK: - 采样与判定
 
     private func sampleTick() {
@@ -323,6 +391,7 @@ final class PresenceMonitor: NSObject {
             devices[id] = d
         }
         updateNameSearch()
+        sampleClassic()
         recomputePresence()
 
         // 锁屏时每 15 秒打一次心跳，方便排查锁屏后蓝牙是否还在采样；
@@ -344,18 +413,29 @@ final class PresenceMonitor: NSObject {
     }
 
     private func recomputePresence() {
-        let s = Settings.shared
-
+        let trusted = Settings.shared.trustedDeviceIDs
         guard bluetoothState == .poweredOn else {
+            blePresence = .unknown
             setPresence(.unknown)
             return
         }
-        let trusted = s.trustedDeviceIDs
-        guard !trusted.isEmpty else {
-            setPresence(.unknown)
-            return
+        let ble = trusted.filter { !ClassicObservation.isClassic($0) }
+        blePresence = computeBLEPresence(ble)
+        let classic = trusted.filter(ClassicObservation.isClassic).map {
+            classicObservations[$0]?.state(at: BroadcastTest.now) ?? .pending
         }
+        if classic.contains(.reachable) { setPresence(.present) }
+        else if classic.isEmpty || blePresence == .present || blePresence == .deadzone { setPresence(blePresence) }
+        else if classic.contains(.pending) || (!ble.isEmpty && blePresence == .unknown) { setPresence(.unknown) }
+        else { setPresence(.absent) }
+    }
 
+    private func computeBLEPresence(_ trusted: [String]) -> PresenceState {
+        guard !trusted.isEmpty else {
+            trustedSince.removeAll()
+            return .unknown
+        }
+        let s = Settings.shared
         let now = Date()
         let trustedSet = Set(trusted)
         trustedSince = trustedSince.filter { trustedSet.contains($0.key) }
@@ -387,15 +467,14 @@ final class PresenceMonitor: NSObject {
                 next = .present
             } else if ema <= exit {
                 next = .absent
-            } else if presence == .present && ema >= enter - h {
+            } else if blePresence == .present && ema >= enter - h {
                 next = .present          // 仍在迟滞带内，保持「在场」
-            } else if presence == .absent && ema <= exit + h {
+            } else if blePresence == .absent && ema <= exit + h {
                 next = .absent           // 仍在迟滞带内，保持「离开」
             } else {
                 next = .deadzone
             }
-            setPresence(next)
-            return
+            return next
         }
 
         // 没有任何新鲜读数
@@ -408,17 +487,15 @@ final class PresenceMonitor: NSObject {
             return lastSeen < selectedAt
         }
         if waitingForNewDevice {
-            setPresence(.unknown)
-            return
+            return .unknown
         }
         if mostRecentAge == .infinity {
-            setPresence(.absent)
-            return
+            return .absent
         }
         if mostRecentAge >= staleThreshold {
-            setPresence(.absent)
+            return .absent
         }
-        // 否则是短暂丢失，保持上一次状态，避免抖动
+        return blePresence
     }
 
     private func setPresence(_ p: PresenceState) {
@@ -455,7 +532,11 @@ extension PresenceMonitor: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetoothState = central.state
         if central.state != .poweredOn {
+            clearClassicEvidence()
+            blePresence = .unknown
+            setPresence(.unknown)
             stopIdentifyingNames()
+            classicLookup.reset()
             if let id = resolving.first { endNameRead(id, cancelConnection: false) }
             BroadcastTest.shared.finish("Mac 蓝牙扫描中断")
         }
