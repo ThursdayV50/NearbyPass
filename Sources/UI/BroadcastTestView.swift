@@ -19,6 +19,9 @@ private struct BroadcastReport: FileDocument {
 struct BroadcastTestView: View {
     @ObservedObject private var test = BroadcastTest.shared
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var classic = BroadcastTest.shared.classicLookup
+    @State private var selectedClassicAddress: String?
+    @State private var candidate: DeviceReading?
     @State private var exporting = false
     @State private var report: BroadcastReport?
     @State private var savedFile: URL?
@@ -79,6 +82,15 @@ struct BroadcastTestView: View {
         .background(Theme.sheet)
         .interactiveDismissDisabled(test.isRunning)
         .onAppear { if test.trial == nil { start() } }
+        .alert("确认手机与 BLE 条目的对应关系", isPresented: Binding(
+            get: { candidate != nil }, set: { if !$0 { candidate = nil } }
+        ), presenting: candidate) { device in
+            Button("仅用于本次检测") { test.select(device) }
+            Button("取消", role: .cancel) {}
+        } message: { device in
+            Text("已通过开关手机蓝牙确认「" + (test.trial?.classicName ?? "") + "」对应「"
+                 + PresenceMonitor.shared.displayName(device.id) + "」（" + String(device.id.prefix(8)) + "）？")
+        }
         .confirmationDialog("重新检测会替换上一次结果", isPresented: $restart) {
             Button("重新检测") { start() }
             Button("取消", role: .cancel) {}
@@ -98,6 +110,8 @@ struct BroadcastTestView: View {
         if segment.phase == .discovery {
             Text("把手机放在 Mac 旁，点选要检测的设备。名称不确定时，可开关手机蓝牙，对照最近广播时间。")
                 .foregroundStyle(Theme.ink2)
+            classicNames(trial)
+            Text("BLE 广播").font(Theme.text(11, .semibold)).foregroundStyle(Theme.ink2)
             let monitor = PresenceMonitor.shared
             let devices = monitor.allDevices().sorted { $0.id < $1.id }
             ScrollView {
@@ -106,7 +120,9 @@ struct BroadcastTestView: View {
                 }
                 VStack(spacing: 2) {
                     ForEach(devices, id: \.id) { device in
-                        Button { test.select(device) } label: {
+                        Button {
+                            if trial.classicName == nil { test.select(device) } else { candidate = device }
+                        } label: {
                             HStack {
                                 Text(monitor.displayName(device.id)).lineLimit(1)
                                 Text(String(device.id.prefix(8))).font(Theme.mono(10)).foregroundStyle(Theme.ink3)
@@ -126,7 +142,7 @@ struct BroadcastTestView: View {
             }
             .frame(height: 160)
         } else {
-            Text(trial.targetName ?? "").font(Theme.text(13, .semibold)).lineLimit(2)
+            Text(trial.displayName ?? "").font(Theme.text(13, .semibold)).lineLimit(2)
             HStack {
                 Text(segment.phase.rawValue)
                 Spacer()
@@ -160,6 +176,43 @@ struct BroadcastTestView: View {
                 }
             case .discovery: EmptyView()
             }
+        }
+    }
+
+    @ViewBuilder private func classicNames(_ trial: BroadcastTrial) -> some View {
+        HStack {
+            Button {
+                selectedClassicAddress = nil
+                test.useClassicName(nil)
+                if classic.isSearching {
+                    classic.reset()
+                } else {
+                    classic.start()
+                }
+            } label: {
+                Label(classic.isSearching ? "停止查询" : "查经典蓝牙名称", systemImage: "magnifyingglass")
+            }
+            if !classic.devices.isEmpty {
+                Picker("经典蓝牙设备", selection: Binding<String?>(
+                    get: { selectedClassicAddress },
+                    set: { address in
+                        selectedClassicAddress = address
+                        test.useClassicName(classic.devices.first { $0.id == address }?.name)
+                    }
+                )) {
+                    Text("选择对照名称").tag(nil as String?)
+                    ForEach(classic.devices) { device in
+                        Text(device.name + " · " + device.id.suffix(5)).tag(Optional(device.id))
+                    }
+                }
+                .labelsHidden()
+            }
+        }
+        if let name = trial.classicName {
+            Text("已查到「" + name + "」。确认对应条目后点下方 BLE 广播；无法确认时可直接结束并导出。")
+                .foregroundStyle(Theme.ink2)
+        } else if let status = classic.status {
+            Text(status).foregroundStyle(Theme.ink2)
         }
     }
 

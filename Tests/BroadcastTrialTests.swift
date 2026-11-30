@@ -45,6 +45,20 @@ struct BroadcastTrialTests {
         unknown.finish("手动结束", at: 70)
         let discovery = unknown.report(appVersion: "test", system: "macOS")
         precondition(discovery.contains("未选定目标") && discovery.contains("70.0 秒"))
+        var lookup = BroadcastTrial(date: Date(), time: 0)
+        lookup.useClassicName("OPPO R17 Pro")
+        lookup.receive(id: "anonymous", at: 2)
+        precondition(lookup.targetID == nil && lookup.current.count == 0)
+        var referenceOnly = lookup
+        referenceOnly.finish("结束", at: 3)
+        precondition(referenceOnly.report(appVersion: "test", system: "macOS").contains("尚未确认对应的 BLE 广播"))
+        lookup.select(id: "abc", name: "未知设备", at: 4)
+        lookup.useClassicName("其他设备")
+        lookup.receive(id: "OPPO R17 Pro", at: 5)
+        lookup.receive(id: "abc", at: 6)
+        precondition(lookup.displayName == "OPPO R17 Pro" && lookup.current.count == 1)
+        lookup.finish("结束", at: 8)
+        precondition(lookup.report(appVersion: "test", system: "macOS").contains("测试者手动对应的 BLE 条目　未知设备 · abc"))
         print("通过：目标隔离、息屏首尾断档、多次往返、无广播、部分报告和中断冻结")
     }
 }

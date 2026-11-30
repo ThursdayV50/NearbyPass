@@ -41,6 +41,7 @@ struct BroadcastTrial {
     let started: Date
     private(set) var segments: [Segment]
     private(set) var targetID: String?
+    private(set) var classicName: String?
     private(set) var targetName: String?
     private(set) var finishReason: String?
     var current: Segment { segments[segments.count - 1] }
@@ -50,6 +51,13 @@ struct BroadcastTrial {
         started = date
         segments = [Segment(.discovery, at: time)]
     }
+
+    mutating func useClassicName(_ name: String?) {
+        guard isRunning, current.phase == .discovery else { return }
+        classicName = name
+    }
+
+    var displayName: String? { classicName ?? targetName }
 
     mutating func select(id: String, name: String, at time: TimeInterval) {
         guard isRunning, current.phase == .discovery else { return }
@@ -98,6 +106,14 @@ struct BroadcastTrial {
             "结束原因　" + (finishReason ?? "检测中"), "",
             "时间相对检测开始。息屏、离开和回到桌边由测试者标记。"
         ]
+        if let classicName {
+            lines.append("经典蓝牙查询名称　" + classicName)
+            if let targetID {
+                lines.append("测试者手动对应的 BLE 条目　" + (targetName ?? "") + " · " + String(targetID.prefix(8)))
+            } else {
+                lines.append("已取得经典蓝牙名称，尚未确认对应的 BLE 广播。")
+            }
+        }
         for (index, segment) in segments.enumerated() {
             guard let end = segment.end else { continue }
             let duration = Self.seconds(segment.elapsed(at: end))

@@ -38,7 +38,7 @@ echo "==> 编译 ${#SRC[@]} 个源文件 (${ARCH}-apple-macos${MIN_OS})"
 ERR="$BUILD/swiftc.err"
 swiftc -O -whole-module-optimization \
   -target "${ARCH}-apple-macos${MIN_OS}" -swift-version 5 \
-  -framework CoreBluetooth -framework AppKit -framework ApplicationServices \
+  -framework CoreBluetooth -framework IOBluetooth -framework AppKit -framework ApplicationServices \
   -framework Security -framework Foundation -framework CoreGraphics \
   -framework IOKit -framework ServiceManagement -framework SwiftUI \
   -o "$BUILD/$APP.bin" \
