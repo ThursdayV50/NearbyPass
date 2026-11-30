@@ -22,7 +22,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             w.makeKeyAndOrderFront(nil)
             w.orderFrontRegardless()
-            AppModel.shared.refresh()
+            AppModel.shared.start()
             return
         }
         build()
@@ -77,6 +77,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         // 窗口关掉就停掉每秒轮询，回到常驻时的低占用
+        BroadcastTest.shared.finish("设置窗口已关闭")
         AppModel.shared.stop()
     }
 }

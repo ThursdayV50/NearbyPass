@@ -45,7 +45,7 @@ final class AutoUnlockHandler {
     /// 界面始终没就绪、重试用尽 —— 本会话内不再尝试。
     /// 和 passwordSuspect 分开：那不是密码错，不能让日志和通知说成密码错。
     private var gaveUpThisSession = false
-    private var busy = false
+    private(set) var busy = false
     /// 界面没就绪（屏保没退、密码框还没出来）导致的重试次数
     private var transientRetries = 0
     private let maxTransientRetries = 3
@@ -77,7 +77,7 @@ final class AutoUnlockHandler {
 
     private func tick() {
         let s = Settings.shared
-        guard s.autoUnlockEnabled, !s.paused else { reset(); return }
+        guard s.autoUnlockEnabled, !s.automationPaused else { reset(); return }
         guard SessionMonitor.shared.state == .locked else { reset(); return }
         guard !attemptedThisSession, !passwordSuspect, !gaveUpThisSession, !busy else { return }
 

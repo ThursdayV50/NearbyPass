@@ -105,6 +105,8 @@ final class Settings {
         set { d.set(newValue, forKey: K.paused) }
     }
 
+    var automationPaused: Bool { paused || BroadcastTest.shared.isRunning }
+
     // MARK: - 时间参数
 
     /// 远离后多久锁屏（秒），15–300

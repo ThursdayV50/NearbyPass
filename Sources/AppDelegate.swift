@@ -61,6 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AutoUnlockHandler.shared.onSessionLocked()
         }
         SessionMonitor.shared.start()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(endTestBeforeSleep(_:)),
+            name: NSWorkspace.willSleepNotification, object: nil)
 
         AutoLockHandler.shared.start()
         AutoUnlockHandler.shared.start()
@@ -106,6 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if autoStarted {
             Log.info("静默启动：不弹窗，只驻留菜单栏")
         }
+    }
+
+    @objc private func endTestBeforeSleep(_ notification: Notification) {
+        BroadcastTest.shared.finish("Mac 进入睡眠")
     }
 
     func applicationWillTerminate(_ notification: Notification) {

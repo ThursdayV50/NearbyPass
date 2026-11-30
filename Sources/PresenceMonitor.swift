@@ -384,6 +384,9 @@ extension PresenceMonitor: CBCentralManagerDelegate {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         bluetoothState = central.state
+        if central.state != .poweredOn {
+            BroadcastTest.shared.finish("Mac 蓝牙扫描中断")
+        }
         switch central.state {
         case .poweredOn:
             Log.info("蓝牙已就绪，开始扫描")
@@ -412,11 +415,12 @@ extension PresenceMonitor: CBCentralManagerDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
+        let id = peripheral.identifier.uuidString
+        BroadcastTest.shared.receive(id: id)
         let rssi = RSSI.intValue
         // 127 是 CoreBluetooth 表示"不可用"的哨兵值
         guard rssi != 127, rssi < 0 else { return }
 
-        let id = peripheral.identifier.uuidString
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let periphName = peripheral.name
         let name = (advName?.isEmpty == false ? advName! : (periphName ?? "未知设备"))

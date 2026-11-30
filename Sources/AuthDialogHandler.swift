@@ -78,7 +78,7 @@ final class AuthDialogHandler {
     private var timer: Timer?
     private var handled: [(target: Target, prompt: Prompt)] = []
     private var cooldownUntil: Date?
-    private var busy = false
+    private(set) var busy = false
 
     private init() {}
 
@@ -93,7 +93,7 @@ final class AuthDialogHandler {
 
     private var canFill: Bool {
         let settings = Settings.shared
-        return settings.authFillEnabled && !settings.paused && AX.isTrusted
+        return settings.authFillEnabled && !settings.automationPaused && AX.isTrusted
             && SessionMonitor.shared.state == .unlocked
             && PresenceMonitor.shared.presence == .present
     }

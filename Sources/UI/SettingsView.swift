@@ -16,6 +16,7 @@ struct SettingsView: View {
 
     @State private var renameTarget: DeviceVM? = nil
     @State private var renameText = ""
+    @State private var showBroadcastTest = false
     @State private var showPasswordSheet = false
     @State private var passwordInput = ""
 
@@ -59,6 +60,7 @@ struct SettingsView: View {
         .sheet(item: $renameTarget) { d in
             renameSheet(d)
         }
+        .sheet(isPresented: $showBroadcastTest) { BroadcastTestView() }
         .sheet(isPresented: $showPasswordSheet) { passwordSheet }
         .onAppear { m.start() }
     }
@@ -230,9 +232,13 @@ struct SettingsView: View {
                 renameTarget = device
             }
 
-            Text("勾选设备用于在场判断，星标设备触发自动解锁。")
-                .font(Theme.text(11))
-                .foregroundStyle(Theme.ink2)
+            HStack {
+                Text("勾选设备用于在场判断，星标设备触发自动解锁。")
+                    .font(Theme.text(11))
+                    .foregroundStyle(Theme.ink2)
+                Spacer()
+                footButton("手机广播检测", "waveform.path.ecg") { showBroadcastTest = true }
+            }
 
             if m.primaryIsWeak {
                 warn("主设备不是随身设备，人离开时可能不会自动锁屏")
