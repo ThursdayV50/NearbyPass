@@ -111,6 +111,7 @@ if [ -f "$KEYCHAIN" ] && security find-identity -p codesigning "$KEYCHAIN" 2>/de
   codesign --force --deep --keychain "$KEYCHAIN" --sign "$SIGN_ID" --identifier "$BID" "$OUT" 2>&1 | sed 's/^/    /'
 else
   echo "==> ad-hoc 签名（缺 .signing/np.keychain → 每次编译后都要重新授权辅助功能）"
+  echo "    注意：ad-hoc 签名每次重编后，钥匙串里的密码项也要在下次启动时点一次「始终允许」"
   codesign --force --deep --sign - --identifier "$BID" "$OUT" 2>&1 | sed 's/^/    /'
 fi
 

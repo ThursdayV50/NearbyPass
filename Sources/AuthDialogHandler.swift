@@ -8,6 +8,7 @@
 import Foundation
 import CoreGraphics
 import ApplicationServices
+import Security
 
 final class AuthDialogHandler {
 
@@ -194,13 +195,16 @@ final class AuthDialogHandler {
             busy = false
             return
         }
-        var password = KeychainStore.shared.load() ?? ""
-
-        guard !password.isEmpty else {
-            Log.error("密码为空，放弃填写")
+        guard let loaded = KeychainStore.shared.load(), !loaded.isEmpty else {
+            if KeychainStore.shared.lastStatus == errSecInteractionNotAllowed {
+                Log.error("钥匙串拒绝读取密码，放弃填写")
+            } else {
+                Log.error("密码为空，放弃填写")
+            }
             busy = false
             return
         }
+        var password = loaded
 
         // ① 目标弹窗还在吗？不在说明用户已经自己完成了
         guard Self.windowExists(windowNumber) else {

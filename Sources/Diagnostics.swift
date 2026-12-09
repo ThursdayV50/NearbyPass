@@ -36,7 +36,10 @@ enum Diagnostics {
         if let rssi = p.bestTrustedRSSI() { out += "（最强信任设备 \(rssi) dBm）" }
         out += "\n"
         out += "辅助功能: \(AX.isTrusted ? "已授权" : "未授权")\n"
-        out += "登录密码: \(KeychainStore.shared.hasPassword() ? "已设置" : "未设置")\n"
+        out += "登录密码: \(KeychainStore.shared.hasPassword() ? "已设置（登录钥匙串）" : "未设置")\n"
+        if KeychainStore.shared.hasLegacyPlaintextFile {
+            out += "⚠️ 旧的明文密码文件仍在，请在设置里重新保存一次密码以完成迁移\n"
+        }
         out += "阈值: 解锁 \(s.unlockThreshold) dBm / 锁屏 \(s.lockThreshold) dBm\n"
         out += "行为: 自动填密=\(onoff(s.authFillEnabled)) 自动解锁=\(onoff(s.autoUnlockEnabled)) " +
                "自动锁屏=\(onoff(s.autoLockEnabled)) 冷却=\(Int(s.authCooldown))s " +
