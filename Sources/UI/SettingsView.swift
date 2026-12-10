@@ -458,7 +458,7 @@ struct SettingsView: View {
     private var passwordSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("设置登录密码").font(Theme.text(13, .semibold))
-            Text("存在本机文件里（权限 600），只用于自动填授权弹窗和自动解锁。")
+            Text("存进 macOS 登录钥匙串，只有 NearbyPass 能读，不随 iCloud 同步；只用于自动填授权弹窗和自动解锁。")
                 .font(Theme.text(10.5)).foregroundStyle(Theme.ink3)
                 .fixedSize(horizontal: false, vertical: true)
             SecureField("登录密码", text: $passwordInput)
@@ -484,6 +484,7 @@ struct SettingsView: View {
             m.refresh()
         } else {
             Log.error("密码保存失败")
+            Dialogs.info("密码保存失败", "系统钥匙串没有接受写入。请检查钥匙串访问权限后重试。")
         }
         passwordInput = ""
         showPasswordSheet = false

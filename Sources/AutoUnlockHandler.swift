@@ -10,6 +10,7 @@ import Foundation
 import CoreGraphics
 import Carbon.HIToolbox
 import IOKit.pwr_mgt
+import Security
 
 final class AutoUnlockHandler {
 
@@ -152,7 +153,15 @@ final class AutoUnlockHandler {
 
     private func fire() {
         guard let password = KeychainStore.shared.load() else {
-            Log.error("未设置密码，无法自动解锁")
+            if KeychainStore.shared.lastStatus == errSecInteractionNotAllowed {
+                // 钥匙串项还没被本次运行信任（例如刚换了签名），锁屏时没人能点授权框。
+                // 不做任何重试，只提示用户手动解锁后去设置里放行一次。
+                Log.error("钥匙串拒绝读取密码，自动解锁无法进行")
+                Notifier.post(title: "自动解锁未完成",
+                              body: "系统钥匙串拒绝了密码读取，请手动解锁；解锁后打开 NearbyPass，在提示里选「始终允许」。")
+            } else {
+                Log.error("未设置密码，无法自动解锁")
+            }
             attemptedThisSession = true
             return
         }

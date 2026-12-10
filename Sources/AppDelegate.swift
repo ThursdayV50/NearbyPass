@@ -30,7 +30,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled],
             reason: "锁屏后仍需持续采样蓝牙信号以判断人是否在附近")
-        Log.info("辅助功能权限: \(AX.isTrusted ? "已授权" : "未授权")；密码: \(KeychainStore.shared.hasPassword() ? "已保存" : "未设置")")
+        // 启动时只读一次密码：既是为了登记日志脱敏，也是钥匙串的「热身」。
+        // 任何授权框都发生在用户已登录、屏幕未锁的时候；锁屏自动解锁时就不再需要交互。
+        let storedPassword = KeychainStore.shared.load()
+        if let pw = storedPassword {
+            Log.shared.registerSecret(pw)
+        }
+        Log.info("辅助功能权限: \(AX.isTrusted ? "已授权" : "未授权")；密码: \(storedPassword != nil ? "已保存" : "未设置")")
 
         applyMenuBarVisibility()
 
@@ -38,10 +44,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(showSettingsFromOutside),
             name: NSNotification.Name("com.lcg.nearbypass.showSettings"), object: nil)
-
-        if let pw = KeychainStore.shared.load() {
-            Log.shared.registerSecret(pw)
-        }
 
         PresenceMonitor.shared.onUpdate = { [weak self] in
             self?.refreshStatus()
