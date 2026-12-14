@@ -12,7 +12,7 @@ struct DeviceVM: Identifiable, Equatable {
     let id: String
     var name: String
     var rssi: Int?
-    var age: TimeInterval
+    var ageSeconds: Int
     var hasRecentBroadcast: Bool
     var trusted: Bool
     var primary: Bool
@@ -20,11 +20,17 @@ struct DeviceVM: Identifiable, Equatable {
     var resolving: Bool
     var kind: DeviceKind = .unknown
     var classicState: ClassicObservation.State?
+    var classicPaired = false
+    var classicConnected = false
     var isClassic: Bool { ClassicObservation.isClassic(id) }
+    var canBePrimary: Bool { !isClassic || classicPaired || primary || rssi != nil }
 
     var broadcastAgeText: String {
-        let seconds = max(0, Int(age))
-        return seconds == 0 ? "刚收到广播" : "\(seconds) 秒前"
+        if isClassic {
+            if classicConnected { return "已连接" }
+            return ageSeconds == 0 ? "刚测到信号" : "\(ageSeconds) 秒前"
+        }
+        return ageSeconds == 0 ? "刚收到广播" : "\(ageSeconds) 秒前"
     }
 }
 
@@ -39,9 +45,6 @@ final class AppModel: ObservableObject {
     @Published var bestRSSI: Int? = nil
     @Published var paused = false
     @Published var showInMenuBar = Settings.shared.showInMenuBar
-
-    // 信号
-    @Published var history: [Int?] = Array(repeating: nil, count: 60)
 
     // 设备
     @Published var devices: [DeviceVM] = []
@@ -73,6 +76,26 @@ final class AppModel: ObservableObject {
         return order.compactMap { best[$0] }
     }
 
+    /// 主列表展示的设备：已勾选/主设备、经典蓝牙以及有可读名称的 BLE 设备
+    var namedDisplayDevices: [DeviceVM] {
+        let named = displayDevices.filter { !$0.unknownName || $0.trusted || $0.primary || $0.isClassic }
+        let pinned = named.filter { $0.primary || $0.trusted }
+        let rest = named.filter { !$0.primary && !$0.trusted }
+        return pinned + rest
+    }
+
+    /// 未勾选且无可读名称的 BLE 广播，默认折叠在底部，展开后按信号由近到远排序
+    var unnamedDisplayDevices: [DeviceVM] {
+        displayDevices
+            .filter { $0.unknownName && !$0.trusted && !$0.primary && !$0.isClassic }
+            .sorted { a, b in
+                let ar = a.rssi ?? -999
+                let br = b.rssi ?? -999
+                if ar != br { return ar > br }
+                return a.id < b.id
+            }
+    }
+
     var primaryName: String {
         guard let id = Settings.shared.primaryDeviceID else { return "" }
         return PresenceMonitor.shared.displayName(id)
@@ -94,6 +117,7 @@ final class AppModel: ObservableObject {
     @Published var hasPassword = false
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published var launchAtLogin = LoginItem.isEnabled || LoginItem.needsApproval
+    @Published var loginItemNeedsApproval = LoginItem.needsApproval
     @Published var loginItemProblem: String? = nil
 
     var bluetoothOn: Bool { bluetoothState == .poweredOn }
@@ -109,16 +133,20 @@ final class AppModel: ObservableObject {
     }
 
     private var timer: Timer?
+    private var lastSystemCheck: TimeInterval = 0
 
     private init() {}
 
     func start() {
+        lastSystemCheck = 0
         refresh()
         guard timer == nil else { return }
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
-        RunLoop.main.add(t, forMode: .common)
+        // 使用 .default 而非 .common：触控板滚动或拖滑块（eventTracking 模式）时自动避让，
+        // 避免每秒触发整页 SwiftUI diff 导致滚动掉帧，停手后立刻恢复刷新。
+        RunLoop.main.add(t, forMode: .default)
         timer = t
     }
 
@@ -130,35 +158,41 @@ final class AppModel: ObservableObject {
     func refresh() {
         let s = Settings.shared
         let p = PresenceMonitor.shared
+        let now = Date()
 
-        presenceText = p.presence.rawValue
-        presenceState = p.presence
-        presenceDot = Self.dot(for: p.presence)
-        bestRSSI = p.bestTrustedRSSI()
-        paused = s.paused
-        showInMenuBar = s.showInMenuBar
+        let nextPresenceText = p.presence.rawValue
+        if presenceText != nextPresenceText { presenceText = nextPresenceText }
+        if presenceState != p.presence {
+            presenceState = p.presence
+            presenceDot = Self.dot(for: p.presence)
+        }
+        let nextBestRSSI = p.bestTrustedRSSI()
+        if bestRSSI != nextBestRSSI { bestRSSI = nextBestRSSI }
+        if paused != s.paused { paused = s.paused }
+        if showInMenuBar != s.showInMenuBar { showInMenuBar = s.showInMenuBar }
         if bluetoothState != p.bluetoothState { bluetoothState = p.bluetoothState }
-        // 登录项状态以系统为准：用户可能直接在「系统设置 › 登录项」里改
-        let loggedIn = LoginItem.isEnabled || LoginItem.needsApproval
-        if loggedIn != launchAtLogin { launchAtLogin = loggedIn }
 
-        // 曲线：取主设备（没有就取最强信任设备）
-        let mainID = s.primaryDeviceID ?? s.trustedDeviceIDs.first
-        if let id = mainID, let d = p.device(id) {
-            history = d.history
-        } else {
-            history = Array(repeating: nil, count: 60)
+        // SMAppService / AX TCC 属于同步系统 IPC，降频到每 4 秒检查一次，避免阻塞主线程渲染帧
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if uptime - lastSystemCheck >= 4.0 {
+            lastSystemCheck = uptime
+            let needsApproval = LoginItem.needsApproval
+            let loggedIn = LoginItem.isEnabled || needsApproval
+            if launchAtLogin != loggedIn { launchAtLogin = loggedIn }
+            if loginItemNeedsApproval != needsApproval { loginItemNeedsApproval = needsApproval }
+            let ax = AX.isTrusted
+            if axTrusted != ax { axTrusted = ax }
         }
 
         let ble: [DeviceVM] = p.allDevices().map { d in
-            let age = Date().timeIntervalSince(d.lastSeen)
+            let age = now.timeIntervalSince(d.lastSeen)
             let live = p.isFresh(d.id) ? d.rawRSSI : nil
             let shown: Int? = live ?? (age < p.staleThreshold ? Int(d.emaRSSI.rounded()) : nil)
             return DeviceVM(
                 id: d.id,
                 name: p.displayName(d.id),
                 rssi: shown,
-                age: age,
+                ageSeconds: max(0, Int(age)),
                 hasRecentBroadcast: live != nil,
                 trusted: s.isTrusted(d.id),
                 primary: s.primaryDeviceID == d.id,
@@ -172,18 +206,31 @@ final class AppModel: ObservableObject {
         for id in s.trustedDeviceIDs where ClassicObservation.isClassic(id) {
             let address = ClassicObservation.address(id)
             if !classics.contains(where: { $0.id == address }) {
-                classics.append(.init(id: address, name: s.learnedName(id) ?? "经典蓝牙设备"))
+                let paired = ClassicNameLookup.resolveDevice(address: address)?.isPaired() == true
+                classics.append(.init(id: address, name: s.learnedName(id) ?? "经典蓝牙设备", paired: paired))
             }
         }
         let classicRows = classics.map { device in
             let id = ClassicObservation.deviceID(device.id)
             let observation = p.classicObservations[id]
-            return DeviceVM(id: id, name: s.alias(id) ?? device.name, rssi: nil,
-                            age: observation?.lastSeen.map { BroadcastTest.now - $0 } ?? 0,
-                            hasRecentBroadcast: false, trusted: s.isTrusted(id), primary: false,
-                            unknownName: false, resolving: false,
-                            kind: device.isPhone ? .wearable : DeviceClassifier.classify(name: device.name, serviceUUIDs: []),
-                            classicState: observation?.state(at: BroadcastTest.now))
+            let connected = p.isClassicConnected(id) || device.connected
+            let signalAge = p.lastSignalDate(id).map { now.timeIntervalSince($0) }
+            let age = signalAge ?? observation?.lastSeen.map { ClassicObservation.now - $0 } ?? 0
+            return DeviceVM(
+                id: id,
+                name: s.alias(id) ?? device.name,
+                rssi: p.displayRSSI(id),
+                ageSeconds: max(0, Int(age)),
+                hasRecentBroadcast: p.isFresh(id),
+                trusted: s.isTrusted(id),
+                primary: s.primaryDeviceID == id,
+                unknownName: false,
+                resolving: false,
+                kind: p.kind(id),
+                classicState: observation?.state(at: ClassicObservation.now),
+                classicPaired: device.paired,
+                classicConnected: connected
+            )
         }
         let all = classicRows + ble
 
@@ -194,36 +241,41 @@ final class AppModel: ObservableObject {
             ? all.filter { $0.kind.isPresenceCapable || $0.trusted || $0.primary }
             : all
         // 随身设备排在前面，其余保持原有相对顺序（不按 RSSI 排，避免行每秒跳动）
-        devices = visible.filter { $0.kind.isPresenceCapable }
-                + visible.filter { !$0.kind.isPresenceCapable }
-        hiddenDeviceCount = all.count - visible.count
-        wearableOnly = filterOn
+        let nextDevices = visible.filter { $0.kind.isPresenceCapable }
+            + visible.filter { !$0.kind.isPresenceCapable }
+        if devices != nextDevices { devices = nextDevices }
+        let nextHidden = all.count - visible.count
+        if hiddenDeviceCount != nextHidden { hiddenDeviceCount = nextHidden }
+        if wearableOnly != filterOn { wearableOnly = filterOn }
 
-        if let pid = s.primaryDeviceID, p.device(pid) != nil {
-            primaryIsWeak = !p.kind(pid).isPresenceCapable
+        let nextPrimaryWeak: Bool
+        if let pid = s.primaryDeviceID, (p.device(pid) != nil || ClassicObservation.isClassic(pid)) {
+            nextPrimaryWeak = !p.kind(pid).isPresenceCapable
         } else {
-            primaryIsWeak = false
+            nextPrimaryWeak = false
         }
-        trustedCount = s.trustedDeviceIDs.count
+        if primaryIsWeak != nextPrimaryWeak { primaryIsWeak = nextPrimaryWeak }
+        let nextTrustedCount = s.trustedDeviceIDs.count
+        if trustedCount != nextTrustedCount { trustedCount = nextTrustedCount }
 
-        unlockThreshold = s.unlockThreshold
-        lockThreshold = s.lockThreshold
-        autoFill = s.authFillEnabled
-        autoUnlock = s.autoUnlockEnabled
-        autoLock = s.autoLockEnabled
-        cooldown = s.authCooldown
-        delay = s.autoLockDelay
+        if unlockThreshold != s.unlockThreshold { unlockThreshold = s.unlockThreshold }
+        if lockThreshold != s.lockThreshold { lockThreshold = s.lockThreshold }
+        if autoFill != s.authFillEnabled { autoFill = s.authFillEnabled }
+        if autoUnlock != s.autoUnlockEnabled { autoUnlock = s.autoUnlockEnabled }
+        if autoLock != s.autoLockEnabled { autoLock = s.autoLockEnabled }
+        if cooldown != s.authCooldown { cooldown = s.authCooldown }
+        if delay != s.autoLockDelay { delay = s.autoLockDelay }
 
-        axTrusted = AX.isTrusted
-        hasPassword = KeychainStore.shared.hasPassword()
+        let nextHasPassword = KeychainStore.shared.hasPassword()
+        if hasPassword != nextHasPassword { hasPassword = nextHasPassword }
     }
 
     private static func dot(for p: PresenceState) -> Color {
         switch p {
-        case .present:  return Color(white: 0.92)
-        case .deadzone: return Color(white: 0.62)
-        case .absent:   return Color(white: 0.42)
-        case .unknown:  return .gray
+        case .present:  return Theme.present
+        case .deadzone: return Theme.caution
+        case .absent:   return Theme.away
+        case .unknown:  return Theme.ink3
         }
     }
 
@@ -231,24 +283,41 @@ final class AppModel: ObservableObject {
 
     func toggleTrust(_ id: String) {
         let s = Settings.shared
+        let p = PresenceMonitor.shared
         let next = !s.isTrusted(id)
         s.setTrusted(id, next)
         if ClassicObservation.isClassic(id) {
-            if next, let device = PresenceMonitor.shared.classicLookup.devices.first(where: {
-                $0.id == ClassicObservation.address(id)
-            }) { s.setLearnedName(id, device.name) }
-            PresenceMonitor.shared.syncClassicTargets()
+            if next {
+                if let device = p.classicLookup.device(forID: id) {
+                    s.setLearnedName(id, device.name)
+                }
+                if s.primaryDeviceID == nil, p.canUseAsPrimary(id) {
+                    s.primaryDeviceID = id
+                }
+            }
+            p.syncClassicTargets()
         } else if next {
             if s.primaryDeviceID == nil { s.primaryDeviceID = id }
-            PresenceMonitor.shared.requestRealName(id)
+            p.requestRealName(id)
+        }
+        if !next, s.primaryDeviceID == nil {
+            s.primaryDeviceID = s.trustedDeviceIDs.first { p.canUseAsPrimary($0) }
         }
         refresh()
     }
 
     func setPrimary(_ id: String) {
-        guard !ClassicObservation.isClassic(id) else { return }
+        guard PresenceMonitor.shared.canUseAsPrimary(id) else { return }
         Settings.shared.primaryDeviceID = id
-        if !Settings.shared.isTrusted(id) { Settings.shared.setTrusted(id, true) }
+        if !Settings.shared.isTrusted(id) {
+            Settings.shared.setTrusted(id, true)
+            if ClassicObservation.isClassic(id) {
+                if let device = PresenceMonitor.shared.classicLookup.device(forID: id) {
+                    Settings.shared.setLearnedName(id, device.name)
+                }
+                PresenceMonitor.shared.syncClassicTargets()
+            }
+        }
         refresh()
     }
 
@@ -256,9 +325,6 @@ final class AppModel: ObservableObject {
         Settings.shared.wearableOnly = on
         refresh()
     }
-
-    /// 已注册但用户还没在系统设置里放行
-    var loginItemNeedsApproval: Bool { LoginItem.needsApproval }
 
     func setLaunchAtLogin(_ on: Bool) {
         if let err = LoginItem.set(on) {
@@ -268,7 +334,9 @@ final class AppModel: ObservableObject {
             loginItemProblem = nil
             Log.info("登录项已\(on ? "启用" : "关闭")（\(LoginItem.statusText)）")
         }
-        launchAtLogin = LoginItem.isEnabled || LoginItem.needsApproval
+        let needsApproval = LoginItem.needsApproval
+        loginItemNeedsApproval = needsApproval
+        launchAtLogin = LoginItem.isEnabled || needsApproval
     }
 
     func rename(_ id: String, to name: String) {

@@ -2,7 +2,7 @@
 //
 // 报告内容：环境、配置摘要、设备表、最近日志。
 // 密码等敏感串在 Log 写入时就已打码（registerSecret/scrub），报告只拼装
-// 已打码的日志行；不读 secret.bin，不输出任何凭证。
+// 已打码的日志行；不读钥匙串密码，不输出任何凭证。
 import AppKit
 import UniformTypeIdentifiers
 
@@ -36,7 +36,10 @@ enum Diagnostics {
         if let rssi = p.bestTrustedRSSI() { out += "（最强信任设备 \(rssi) dBm）" }
         out += "\n"
         out += "辅助功能: \(AX.isTrusted ? "已授权" : "未授权")\n"
-        out += "登录密码: \(KeychainStore.shared.hasPassword() ? "已设置" : "未设置")\n"
+        out += "登录密码: \(KeychainStore.shared.hasPassword() ? "已设置（登录钥匙串）" : "未设置")\n"
+        if KeychainStore.shared.hasLegacyPlaintextFile {
+            out += "⚠️ 旧的明文密码文件仍在，请在设置里重新保存一次密码以完成迁移\n"
+        }
         out += "阈值: 解锁 \(s.unlockThreshold) dBm / 锁屏 \(s.lockThreshold) dBm\n"
         out += "行为: 自动填密=\(onoff(s.authFillEnabled)) 自动解锁=\(onoff(s.autoUnlockEnabled)) " +
                "自动锁屏=\(onoff(s.autoLockEnabled)) 冷却=\(Int(s.authCooldown))s " +
@@ -54,6 +57,31 @@ enum Diagnostics {
             let age = Int(Date().timeIntervalSince(d.lastSeen))
             out += "\(star)\(check) \(p.displayName(d.id))  [\(p.kind(d.id).badge)]  " +
                    "raw=\(d.rawRSSI) ema=\(Int(d.emaRSSI.rounded()))dBm  \(age)s前\n"
+        }
+
+        out += "\n=== 经典蓝牙（★主设备 ✓已勾选）===\n"
+        var classicIDs = p.classicLookup.devices.map { ClassicObservation.deviceID($0.id) }
+        for id in s.trustedDeviceIDs where ClassicObservation.isClassic(id) && !classicIDs.contains(id) {
+            classicIDs.append(id)
+        }
+        if classicIDs.isEmpty {
+            out += "（无已配对或已发现的经典蓝牙设备）\n"
+        }
+        for id in classicIDs {
+            let star = s.primaryDeviceID == id ? "★" : " "
+            let check = s.isTrusted(id) ? "✓" : " "
+            let item = p.classicLookup.device(forID: id)
+            let pairedText = item?.paired == true ? "已配对" : "未配对"
+            let connText = p.isClassicConnected(id) ? "已连接" : "未连接"
+            let obsText = p.classicObservations[id]?.state(at: ClassicObservation.now).rawValue ?? "未监测"
+            let sigText: String
+            if let sig = p.classicSignals[id] {
+                let age = Int(Date().timeIntervalSince(sig.lastSeen))
+                sigText = "raw=\(sig.rawRSSI) ema=\(Int(sig.emaRSSI.rounded()))dBm \(age)s前"
+            } else {
+                sigText = "无RSSI"
+            }
+            out += "\(star)\(check) \(p.displayName(id))  [\(p.kind(id).badge) · \(pairedText) · \(connText) · \(obsText)]  \(sigText)\n"
         }
 
         out += "\n=== 最近日志（敏感串已打码）===\n"

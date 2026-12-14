@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Security
 
 final class AuthDialogHandler {
     static let shared = AuthDialogHandler()
@@ -93,9 +94,9 @@ final class AuthDialogHandler {
 
     private var canFill: Bool {
         let settings = Settings.shared
-        return settings.authFillEnabled && !settings.automationPaused && AX.isTrusted
+        return settings.authFillEnabled && !settings.paused && AX.isTrusted
             && SessionMonitor.shared.state == .unlocked
-            && PresenceMonitor.shared.blePresence == .present
+            && PresenceMonitor.shared.signalPresence == .present
     }
 
     private func tick() {
@@ -328,7 +329,13 @@ final class AuthDialogHandler {
         let userTyped = AX.fieldHasText(field)
         if !userTyped {
             guard var password = KeychainStore.shared.load(), !password.isEmpty else {
-                finish("请先设置登录密码")
+                if KeychainStore.shared.lastStatus == errSecInteractionNotAllowed {
+                    Log.error("钥匙串拒绝读取密码，放弃填写")
+                    finish("钥匙串拒绝读取密码，请先在提示中允许访问")
+                } else {
+                    Log.error("密码为空，放弃填写")
+                    finish("请先设置登录密码")
+                }
                 return
             }
             defer { KeychainStore.zeroString(&password) }

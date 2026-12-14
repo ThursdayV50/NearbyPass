@@ -1,239 +1,287 @@
-// Theme.swift — 1.2.10 的视觉基线
-//
-// 设计取自 docs/redesign/index.html：冷纸底、石墨字、琥珀刻度灯。
-// 这里只放"值"，不放布局：布局在 SettingsView 里，距离场在 1.3.0 单独加。
+// Theme.swift — Apple Liquid Glass 自适应视觉令牌与高透分组卡片
 
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 enum Theme {
 
-    // MARK: 色
+    // MARK: 自适应语义色
 
-    /// 窗口底：冷纸灰，比纯白低一档，长时间看不刺眼
-    static let paper = Color(red: 0.906, green: 0.918, blue: 0.922)      // #E7EAEB
-    /// 面板底：稍亮一点，用来和 header / footer 分层
-    static let sheet = Color(red: 0.957, green: 0.961, blue: 0.965)      // #F4F5F6
-    static let sheet2 = Color(red: 0.984, green: 0.984, blue: 0.988)     // #FBFBFC
+    /// 内容卡片表面（纯中性白 / 深空灰，高对比度，滚过液态玻璃边缘时形成干净折射）
+    static func cardFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.062)
+            : Color.white.opacity(0.84)
+    }
 
-    static let ink = Color(red: 0.082, green: 0.098, blue: 0.106)        // #15191B
-    static let ink2 = Color(red: 0.298, green: 0.325, blue: 0.349)       // #4C5359
-    static let ink3 = Color(red: 0.541, green: 0.569, blue: 0.592)       // #8A9197
+    /// 镜面边缘高光渐变（左上亮、右下淡，还原玻璃/晶体受光感）
+    static var specularBorder: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color.white.opacity(0.55),
+                Color.white.opacity(0.14),
+                Color.white.opacity(0.26)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
 
-    /// 发丝线：深墨 10%，压在浅底上刚好"看得见但不抢"
-    static let hair = Color(red: 0.20, green: 0.24, blue: 0.26).opacity(0.11)
-    static let hair2 = Color(red: 0.20, green: 0.24, blue: 0.26).opacity(0.055)
+    static func cardBorder(_ scheme: ColorScheme) -> LinearGradient {
+        LinearGradient(
+            colors: scheme == .dark
+                ? [Color.white.opacity(0.20), Color.white.opacity(0.06), Color.white.opacity(0.12)]
+                : [Color.white.opacity(0.92), Color.black.opacity(0.06), Color.white.opacity(0.65)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
 
-    /// 琥珀刻度灯：只给"会变的东西"——阈值、主设备、活数据
-    static let signal = Color(red: 0.545, green: 0.369, blue: 0.0)       // #8B5E00
-    static let signalSoft = Color(red: 0.604, green: 0.416, blue: 0.0).opacity(0.16)
-    /// 离开 / 警告
-    static let away = Color(red: 0.643, green: 0.275, blue: 0.184)       // #A4462F
+    static let surfaceHover = Color.primary.opacity(0.055)
+    static let sheet = Color(nsColor: .windowBackgroundColor)
 
-    /// 开关打开时的石墨实心：灰调开关在浅底上开/关几乎没差别，必须给实心
-    static let switchOn = Color(red: 0.227, green: 0.255, blue: 0.271)   // #3A4145
+    /// 4 级原生文本层次
+    static let ink = Color.primary
+    static let ink2 = Color.secondary
+    static let ink3 = Color(nsColor: .tertiaryLabelColor)
+    static let ink4 = Color(nsColor: .quaternaryLabelColor)
 
-    // MARK: 字
+    static let hair = Color.primary.opacity(0.10)
+    static let hair2 = Color.primary.opacity(0.065)
+
+    /// 语义信号色
+    static let signal = Color.accentColor
+    static let signalSoft = Color.accentColor.opacity(0.14)
+    static let present = Color.green
+    static let caution = Color.orange
+    static let away = Color.red
+    static let star = Color.orange
+    static let switchOn = Color.accentColor
+
+    // MARK: 排版
 
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
     }
+
     static func text(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight)
     }
-    /// 小标题：全大写 + 拉开字距，比正文低一档存在感
-    static func label() -> Font { .system(size: 10, weight: .semibold) }
+
+    static func label() -> Font {
+        .system(size: 11.5, weight: .semibold)
+    }
 }
 
-// MARK: - 分组
+// MARK: - 晶透分组卡片（内容层，高清晰度，滚过液态玻璃浮层时形成清晰折射线条）
 
-/// 一个分组：小标题 + 内容，下面一条发丝线。
-/// 不用卡片：卡片堆叠会让每一块都像独立的窗口，翻一遍很累。
 struct Section<Content: View>: View {
     let title: String
     var note: String? = nil
     var noteIsSignal: Bool = false
+    var grouped: Bool = true
     @ViewBuilder var content: () -> Content
 
+    @Environment(\.colorScheme) private var colorScheme
+    private var cardShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: OSCorners.current.card, style: .continuous)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(title)
                     .font(Theme.label())
-                    .tracking(0.9)
-                    .foregroundStyle(Theme.ink3)
+                    .foregroundStyle(Theme.ink2)
                 Spacer(minLength: 8)
                 if let note {
                     Text(note)
-                        .font(Theme.text(10))
+                        .font(Theme.text(11))
                         .foregroundStyle(noteIsSignal ? Theme.signal : Theme.ink3)
+                        .monospacedDigit()
                 }
             }
-            content()
+            .padding(.horizontal, 4)
+
+            if grouped {
+                content()
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        // 阴影仅挂在纯圆角底形上，走硬件 shadowPath，避免滚动时整张卡片离屏重绘
+                        cardShape
+                            .fill(Theme.cardFill(colorScheme))
+                            .shadow(
+                                color: .black.opacity(colorScheme == .dark ? 0.18 : 0.045),
+                                radius: 10,
+                                y: 3
+                            )
+                    }
+                    .overlay {
+                        cardShape
+                            .strokeBorder(Theme.cardBorder(colorScheme), lineWidth: 0.9)
+                            .allowsHitTesting(false)
+                    }
+            } else {
+                content()
+            }
         }
-        .padding(.top, 14)
-        .padding(.bottom, 12)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Theme.hair2).frame(height: 1)
-        }
+        .padding(.top, 16)
     }
 }
 
-/// 从属行：挂在上面那个开关底下的参数，靠缩进和一根竖线表达归属
+/// 分组卡片内的从属设置区
 struct SubRow<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            Rectangle()
-                .fill(Theme.hair)
-                .frame(width: 1)
-                .padding(.leading, 4)
-                .padding(.vertical, 2)
-            content()
-                .padding(.leading, 11)
-        }
+        let shape = RoundedRectangle(cornerRadius: OSCorners.current.inset, style: .continuous)
+        content()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.primary.opacity(0.04), in: shape)
+            .overlay(shape.strokeBorder(Theme.hair2, lineWidth: 0.75))
     }
 }
 
-// MARK: - 开关
+// MARK: - 原生开关行
 
-/// 统一开关外观：石墨实心 + 小号
 struct InkToggle: View {
     let title: String
     var subtitle: String? = nil
     @Binding var isOn: Bool
 
     var body: some View {
-        Toggle(isOn: $isOn) {
+        HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(Theme.text(11.5, .medium)).foregroundStyle(Theme.ink)
+                Text(title)
+                    .font(Theme.text(12.5, .medium))
+                    .foregroundStyle(Theme.ink)
                 if let subtitle {
-                    Text(subtitle).font(Theme.text(10)).foregroundStyle(Theme.ink3)
+                    Text(subtitle)
+                        .font(Theme.text(11))
+                        .foregroundStyle(Theme.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            Spacer(minLength: 8)
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(Theme.switchOn)
         }
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .tint(Theme.switchOn)
     }
 }
 
-// MARK: - 勾选
+// MARK: - 勾选圆点
 
-/// 设备行的勾选：空心圆 → 实心黑圆 + 白勾。
-/// 用 SF Symbol 的 checkmark.circle.fill 会有个粗白圈，和行高不配，所以自绘。
 struct CheckCircle: View {
     let on: Bool
-    var size: CGFloat = 15
+    var size: CGFloat = 17
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(on ? Theme.ink : Color.clear)
+                .fill(on ? Theme.signal : Color.clear)
             Circle()
-                .strokeBorder(on ? Theme.ink : Theme.ink.opacity(0.30), lineWidth: 1.4)
+                .strokeBorder(on ? Theme.signal : Color.primary.opacity(0.28), lineWidth: 1.5)
             if on {
-                Path { p in
-                    p.move(to: CGPoint(x: size * 0.30, y: size * 0.52))
-                    p.addLine(to: CGPoint(x: size * 0.44, y: size * 0.66))
-                    p.addLine(to: CGPoint(x: size * 0.71, y: size * 0.35))
-                }
-                .stroke(Theme.sheet, style: StrokeStyle(lineWidth: 1.7,
-                                                        lineCap: .round, lineJoin: .round))
+                Image(systemName: "checkmark")
+                    .font(.system(size: size * 0.56, weight: .bold))
+                    .foregroundStyle(.white)
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
             }
         }
         .frame(width: size, height: size)
+        .animation(.spring(response: 0.25, dampingFraction: 0.78), value: on)
     }
 }
 
-// MARK: - 星标
-
-/// 五角星。选中时 fill + 同色描边（描边把尖角磨圆），所以看起来是圆润的实心星，
-/// 而不是系统 star.fill 那种锐角。
-struct StarShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        let c = CGPoint(x: rect.midX, y: rect.midY)
-        let outer = min(rect.width, rect.height) / 2
-        let inner = outer * 0.47
-        var p = Path()
-        for i in 0 ..< 10 {
-            let r = i % 2 == 0 ? outer : inner
-            let a = -CGFloat.pi / 2 + CGFloat(i) * .pi / 5
-            let pt = CGPoint(x: c.x + cos(a) * r, y: c.y + sin(a) * r)
-            if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
-        }
-        p.closeSubpath()
-        return p
-    }
-}
+// MARK: - 主设备星标
 
 struct StarMark: View {
     let on: Bool
     var size: CGFloat = 15
 
     var body: some View {
-        ZStack {
-            if on {
-                StarShape().fill(Theme.signal)
-            }
-            StarShape().stroke(
-                on ? Theme.signal : Theme.ink.opacity(0.26),
-                style: StrokeStyle(lineWidth: on ? 1.1 : 1.7,
-                                   lineCap: .round, lineJoin: .round))
-        }
-        .frame(width: size, height: size)
+        Image(systemName: on ? "star.fill" : "star")
+            .font(.system(size: size, weight: on ? .semibold : .regular))
+            .foregroundStyle(on ? Theme.star : Color.primary.opacity(0.28))
+            .shadow(color: on ? Theme.star.opacity(0.45) : .clear, radius: 5)
+            .scaleEffect(on ? 1.06 : 1.0)
+            .animation(.spring(response: 0.26, dampingFraction: 0.72), value: on)
     }
 }
 
-// MARK: - 本机机型
+// MARK: - 本机机型与系统真实硬件图标（CoreTypes.bundle 原生高清 3D 设备图）
 
-/// 从 hw.model 认机型。SF Symbols 里有一套 mac* 线稿图标，风格和这套界面一致，
-/// 好过自己画五个 path 还要一个个调比例。
 enum HostKind: String {
-    case mini, laptop, imac, studio, pro, unknown
+    case mini, macbookPro, macbookAir, laptop, imac, studio, pro, unknown
 
+    /// 现代 SF Symbol 兜底（仅当系统取不到真实硬件图标时使用）
     var symbol: String {
         switch self {
-        case .mini: return "macmini"
-        case .laptop: return "macbook"
-        case .imac: return "imac"
-        case .studio: return "macstudio"
-        case .pro: return "macpro"
-        case .unknown: return "desktopcomputer"
+        case .mini:       return "macmini.gen2"
+        case .macbookPro: return "macbook.gen2"
+        case .macbookAir: return "macbook.gen2"
+        case .laptop:     return "macbook"
+        case .imac:       return "desktopcomputer"
+        case .studio:     return "macstudio"
+        case .pro:        return "macpro.gen3"
+        case .unknown:    return "desktopcomputer"
         }
     }
 
     var title: String {
         switch self {
-        case .mini: return "Mac mini"
-        case .laptop: return "MacBook"
-        case .imac: return "iMac"
-        case .studio: return "Mac Studio"
-        case .pro: return "Mac Pro"
-        case .unknown: return "这台 Mac"
+        case .mini:       return "Mac mini"
+        case .macbookPro: return "MacBook Pro"
+        case .macbookAir: return "MacBook Air"
+        case .laptop:     return "MacBook"
+        case .imac:       return "iMac"
+        case .studio:     return "Mac Studio"
+        case .pro:        return "Mac Pro"
+        case .unknown:    return "这台 Mac"
         }
     }
 
-    static func from(model: String) -> HostKind {
+    static func from(model: String, utiIdentifier: String? = nil) -> HostKind {
+        let id = (utiIdentifier ?? "").lowercased()
+        if id.contains("macbookpro") { return .macbookPro }
+        if id.contains("macbookair") { return .macbookAir }
+        if id.contains("macbook") { return .laptop }
+        if id.contains("macmini") { return .mini }
+        if id.contains("macstudio") { return .studio }
+        if id.contains("macpro") { return .pro }
+        if id.contains("imac") { return .imac }
+
+        if model.hasPrefix("MacBookPro") { return .macbookPro }
+        if model.hasPrefix("MacBookAir") { return .macbookAir }
         if model.hasPrefix("MacBook") { return .laptop }
         if model.hasPrefix("iMac") { return .imac }
         if model.hasPrefix("Macmini") { return .mini }
         if model.hasPrefix("MacPro") { return .pro }
-        // Mac13,x / Mac14,x(13|14) 是 Mac Studio；Mac16,10 是 M4 Mac mini
         if model.hasPrefix("Mac13,") || model.hasPrefix("Mac14,13") || model.hasPrefix("Mac14,14") {
             return .studio
         }
-        if model == "Mac16,10" { return .mini }
-        if model.hasPrefix("Mac16,") { return .mini }
+        if model == "Mac16,10" || model.hasPrefix("Mac16,") { return .mini }
         return .unknown
     }
 }
 
-enum HostModel {
-    private static var cached: (kind: HostKind, model: String)?
+struct HostInfo {
+    let kind: HostKind
+    let model: String
+    let displayTitle: String
+    let hardwareIcon: NSImage?
+}
 
-    static var current: (kind: HostKind, model: String) {
+enum HostModel {
+    private static var cached: HostInfo?
+
+    static var current: HostInfo {
         if let cached { return cached }
         var size = 0
         sysctlbyname("hw.model", nil, &size, nil, 0)
@@ -244,8 +292,46 @@ enum HostModel {
                 model = String(cString: buf)
             }
         }
-        let r = (HostKind.from(model: model), model)
-        cached = r
-        return r
+
+        let tagClass = UTTagClass(rawValue: "com.apple.device-model-code")
+        let utType = model.isEmpty ? nil : UTType(tag: model, tagClass: tagClass, conformingTo: nil)
+        let kind = HostKind.from(model: model, utiIdentifier: utType?.identifier)
+        let localized = utType?.localizedDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = (localized?.isEmpty == false) ? localized! : kind.title
+
+        let rawIcon: NSImage? = utType.map { NSWorkspace.shared.icon(for: $0) }
+            ?? NSImage(named: NSImage.computerName)
+        let hiResIcon: NSImage? = rawIcon.flatMap { source in
+            let copy = (source.copy() as? NSImage) ?? source
+            copy.size = NSSize(width: 128, height: 128)
+            return copy
+        }
+
+        let info = HostInfo(kind: kind, model: model, displayTitle: displayTitle, hardwareIcon: hiResIcon)
+        cached = info
+        return info
+    }
+}
+
+/// 渲染本机真实苹果高清硬件图（如 2024 M4 Mac mini / MacBook Pro / Mac Studio），缺失时回退到现代 SF Symbol
+struct HostDeviceIcon: View {
+    var size: CGFloat
+    var host: HostInfo = HostModel.current
+
+    var body: some View {
+        if let img = host.hardwareIcon {
+            Image(nsImage: img)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .shadow(color: .black.opacity(0.16), radius: size * 0.08, y: size * 0.04)
+        } else {
+            Image(systemName: host.kind.symbol)
+                .symbolRenderingMode(.hierarchical)
+                .font(.system(size: size * 0.65, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.85))
+                .frame(width: size, height: size)
+        }
     }
 }

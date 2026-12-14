@@ -24,7 +24,7 @@ final class AutoLockHandler {
 
     private func tick() {
         let s = Settings.shared
-        guard s.autoLockEnabled, !s.automationPaused else { clear(); return }
+        guard s.autoLockEnabled, !s.paused else { clear(); return }
         guard SessionMonitor.shared.state == .unlocked else { clear(); return }
         guard !busy else { return }
 

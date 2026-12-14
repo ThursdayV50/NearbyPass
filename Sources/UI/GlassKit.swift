@@ -1,262 +1,458 @@
-// GlassKit.swift — 液态玻璃与通用视觉件
+// GlassKit.swift — Apple Liquid Glass 原生封装（真通透折射 .clear + 交互高光 .interactive()）
 //
-// macOS 26 起 AppKit/SwiftUI 都有真正的 Liquid Glass。
-// 26 以下回退到 ultraThinMaterial（视觉接近，但不是真玻璃）。
+// 为什么真液态玻璃看起来像「液态水滴」而不是「磨砂玻璃」：
+//   1. 不再用旧版 NSVisualEffectView 整窗涂成平灰磨砂，而是用有层次的光学底布 + 内容直接从玻璃下穿行，
+//      让 GPU 折射着色器（lensing）真正弯曲背后的光晕、线条与文字；
+//   2. 悬浮胶囊/圆章/Dock 默认使用 SwiftUI.Glass.clear.interactive()，打开通透透镜折射与鼠标流动高光；
+//   3. 多个相近玻璃件用 GlassEffectContainer + glassEffectID 编组，实现水滴融合与形变动画。
 
 import SwiftUI
 import AppKit
 
-enum Glass {
-    /// 是否支持真玻璃
+enum LiquidGlass {
     static var available: Bool {
         if #available(macOS 26.0, *) { return true }
         return false
     }
 }
 
-// MARK: - 玻璃卡片
+/// 按 macOS 主版本号自适应圆角体系：
+///   · macOS 26 (Tahoe) / macOS 27+：大圆角（窗口 26pt），外围容器优先使用原生 ConcentricRectangle 自动贴合系统窗口曲率
+///   · macOS 14 (Sonoma) / macOS 15 (Sequoia)：经典紧致圆角（窗口 10pt，避免大圆角与系统窗口违和）
+struct OSCorners: Equatable {
+    let usesConcentricWindow: Bool
+    let island: CGFloat         // 左侧悬浮雷达岛（macOS 26+ 用 ConcentricRectangle 实时计算，此处作最小半径/回退值）
+    let card: CGFloat           // 右侧设置分组卡片 & 设备面板
+    let hud: CGFloat            // 雷达底部遥测液态玻璃胶囊
+    let inset: CGFloat          // 卡片内部从属区（SubRow / 警告条）
+    let badge: CGFloat          // 设备行图标底框
+    let confirmPanel: CGFloat   // 授权确认浮窗
 
-struct GlassCard<Content: View>: View {
-    var radius: CGFloat = 18
-    var padding: CGFloat = 16
-    @ViewBuilder var content: () -> Content
+    static let current = forOSMajorVersion(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
 
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        content()
-            .padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .modifier(GlassSurface(radius: radius, shape: shape))
+    static func forOSMajorVersion(_ major: Int) -> OSCorners {
+        if major >= 26 {
+            return OSCorners(
+                usesConcentricWindow: true,
+                island: 18,
+                card: 16,
+                hud: 14,
+                inset: 10,
+                badge: 9,
+                confirmPanel: 26
+            )
+        }
+        return OSCorners(
+            usesConcentricWindow: false,
+            island: 12,
+            card: 10,
+            hud: 10,
+            inset: 7,
+            badge: 7,
+            confirmPanel: 14
+        )
     }
 }
 
-/// 把一块内容放到玻璃上。26 用真玻璃，以下用材质 + 描边模拟。
-struct GlassSurface: ViewModifier {
-    var radius: CGFloat
-    var shape: RoundedRectangle
+/// 同心圆角容器表面：macOS 26/27+ 使用系统原生 ConcentricRectangle 自动与窗口圆角同心，
+/// macOS 14/15 回退到平滑的 RoundedRectangle。
+struct ConcentricSurfaceModifier<BorderStyle: ShapeStyle>: ViewModifier {
+    var minimum: CGFloat
+    var fallbackRadius: CGFloat
+    var fill: Color
+    var border: BorderStyle
+    var lineWidth: CGFloat
+    var shadowColor: Color = .clear
+    var shadowRadius: CGFloat = 0
+    var shadowY: CGFloat = 0
 
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            content.glassEffect(.regular, in: shape)
+            let shape = ConcentricRectangle(
+                corners: .concentric(minimum: .fixed(minimum)),
+                isUniform: true
+            )
+            content
+                .clipShape(shape)
+                .background {
+                    shape
+                        .fill(fill)
+                        .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
+                }
+                .overlay {
+                    shape.stroke(border, lineWidth: lineWidth * 2)
+                        .clipShape(shape)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            let shape = RoundedRectangle(cornerRadius: fallbackRadius, style: .continuous)
+            content
+                .clipShape(shape)
+                .background {
+                    shape
+                        .fill(fill)
+                        .shadow(color: shadowColor, radius: shadowRadius, y: shadowY)
+                }
+                .overlay {
+                    shape.stroke(border, lineWidth: lineWidth * 2)
+                        .clipShape(shape)
+                        .allowsHitTesting(false)
+                }
+        }
+    }
+}
+
+/// 同心圆角液态玻璃修饰器：macOS 26/27+ 贴合外层容器圆角自动计算同心曲率
+struct LiquidGlassConcentricModifier: ViewModifier {
+    var minimum: CGFloat
+    var fallbackRadius: CGFloat
+    var tint: Color?
+    var interactive: Bool
+    var clear: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            let shape = ConcentricRectangle(
+                corners: .concentric(minimum: .fixed(minimum)),
+                isUniform: true
+            )
+            let base: SwiftUI.Glass = clear ? .clear : .regular
+            let tinted = tint.map { base.tint($0) } ?? base
+            let finalGlass = interactive ? tinted.interactive() : tinted
+            content.glassEffect(finalGlass, in: shape)
+        } else {
+            content.liquidGlassRect(
+                cornerRadius: fallbackRadius,
+                tint: tint,
+                interactive: interactive,
+                clear: clear
+            )
+        }
+    }
+}
+
+// MARK: - 纯净中性苹果硬件画布（无蓝紫 AI 渐变，靠真实内容与几何线条穿过 .clear 液态玻璃产生折射）
+
+struct LiquidCanvasBackdrop: View {
+    var presence: PresenceState = .unknown
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        ZStack {
+            // 纯中性银白（浅色）/ 深空石墨（深色），完全对齐 macOS 原生系统设置与 Finder 底色
+            LinearGradient(
+                colors: isDark
+                    ? [Color(white: 0.105), Color(white: 0.075)]
+                    : [Color(white: 0.955), Color(white: 0.922)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            // 极克制的顶部柔光反射，模拟自然天光，不带任何蓝紫色偏
+            LinearGradient(
+                colors: [
+                    Color.white.opacity(isDark ? 0.045 : 0.55),
+                    .clear
+                ],
+                startPoint: .top,
+                endPoint: UnitPoint(x: 0.5, y: 0.35)
+            )
+        }
+    }
+}
+
+// MARK: - GlassEffectContainer 兼容包装
+
+struct LiquidGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 12
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+}
+
+// MARK: - 真液态玻璃表面修饰器（默认 .clear + .interactive()：通透透镜折射 + 光标高光）
+
+struct LiquidGlassCapsuleModifier: ViewModifier {
+    var tint: Color?
+    var interactive: Bool
+    var clear: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            let base: SwiftUI.Glass = clear ? .clear : .regular
+            let tinted = tint.map { base.tint($0) } ?? base
+            let finalGlass = interactive ? tinted.interactive() : tinted
+            content.glassEffect(finalGlass, in: .capsule)
         } else {
             content
-                .background(.ultraThinMaterial, in: shape)
-                .overlay(shape.strokeBorder(.white.opacity(0.10), lineWidth: 1))
+                .background {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .overlay {
+                            if let tint { Capsule().fill(tint.opacity(0.16)) }
+                        }
+                }
+                .overlay {
+                    Capsule().strokeBorder(Theme.specularBorder, lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
         }
     }
 }
 
-// MARK: - 品牌背景
-//
-// 窗口本身透明，背景用自绘渐变。玻璃卡片采样的是它，
-// 于是能拿到稳定的色晕，不会因为用户换壁纸就变得难看。
+struct LiquidGlassRectModifier: ViewModifier {
+    var cornerRadius: CGFloat
+    var tint: Color?
+    var interactive: Bool
+    var clear: Bool
 
-struct BrandBackground: View {
-    var body: some View {
-        ZStack {
-            // 中性石墨色，不用彩色。玻璃只需要一点明暗差，颜色交给内容本身。
-            LinearGradient(
-                colors: [Color(white: 0.145),
-                         Color(white: 0.105)],
-                startPoint: .top, endPoint: .bottom)
-            // 顶部一道极淡的高光，模拟光源在窗口上方
-            LinearGradient(
-                colors: [Color.white.opacity(0.055), .clear],
-                startPoint: .top, endPoint: .center)
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(macOS 26.0, *) {
+            let base: SwiftUI.Glass = clear ? .clear : .regular
+            let tinted = tint.map { base.tint($0) } ?? base
+            let finalGlass = interactive ? tinted.interactive() : tinted
+            content.glassEffect(finalGlass, in: shape)
+        } else {
+            content
+                .background {
+                    shape
+                        .fill(.ultraThinMaterial)
+                        .overlay {
+                            if let tint { shape.fill(tint.opacity(0.16)) }
+                        }
+                }
+                .overlay {
+                    shape.strokeBorder(Theme.specularBorder, lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(0.12), radius: 14, y: 5)
         }
     }
 }
 
-// MARK: - 小标题
+struct LiquidGlassCircleModifier: ViewModifier {
+    var tint: Color?
+    var interactive: Bool
+    var clear: Bool
 
-struct CardTitle: View {
-    let text: String
-    var note: String? = nil
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            let base: SwiftUI.Glass = clear ? .clear : .regular
+            let tinted = tint.map { base.tint($0) } ?? base
+            let finalGlass = interactive ? tinted.interactive() : tinted
+            content.glassEffect(finalGlass, in: .circle)
+        } else {
+            content
+                .background {
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                        .overlay {
+                            if let tint { Circle().fill(tint.opacity(0.16)) }
+                        }
+                }
+                .overlay {
+                    Circle().strokeBorder(Theme.specularBorder, lineWidth: 1)
+                }
+        }
+    }
+}
 
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(text).font(.system(size: 13, weight: .semibold))
-            Spacer(minLength: 8)
-            if let note {
-                Text(note).font(.system(size: 10.5)).foregroundStyle(.secondary)
+struct LiquidGlassIDModifier<ID: Hashable & Sendable>: ViewModifier {
+    let id: ID
+    let namespace: Namespace.ID
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.glassEffectID(id, in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - 液态玻璃按钮样式与滚动边缘柔化
+
+struct LiquidGlassButtonModifier: ViewModifier {
+    var prominent: Bool
+    var tint: Color?
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            if prominent {
+                if let tint {
+                    content.buttonStyle(.glassProminent).tint(tint)
+                } else {
+                    content.buttonStyle(.glassProminent)
+                }
+            } else {
+                if let tint {
+                    content.buttonStyle(.glass).tint(tint)
+                } else {
+                    content.buttonStyle(.glass)
+                }
+            }
+        } else {
+            if prominent {
+                if let tint {
+                    content.buttonStyle(.borderedProminent).tint(tint)
+                } else {
+                    content.buttonStyle(.borderedProminent)
+                }
+            } else {
+                content.buttonStyle(.bordered)
             }
         }
     }
 }
 
-// MARK: - 状态胶囊
-
-struct StatusPill: View {
-    let text: String
-    let dot: Color
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle().fill(dot).frame(width: 7, height: 7)
-                .shadow(color: dot.opacity(0.7), radius: 3)
-            Text(text).font(.system(size: 11.5, weight: .medium)).monospacedDigit()
+struct LiquidScrollEdgeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .vertical)
+        } else {
+            content
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(.white.opacity(0.07), in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.10), lineWidth: 1))
     }
 }
 
-// MARK: - 信号条（一列细竖条，替代原来的 5 格）
+extension View {
+    func liquidGlassCapsule(
+        tint: Color? = nil,
+        interactive: Bool = true,
+        clear: Bool = true
+    ) -> some View {
+        modifier(LiquidGlassCapsuleModifier(tint: tint, interactive: interactive, clear: clear))
+    }
+
+    func liquidGlassRect(
+        cornerRadius: CGFloat = OSCorners.current.card,
+        tint: Color? = nil,
+        interactive: Bool = true,
+        clear: Bool = true
+    ) -> some View {
+        modifier(LiquidGlassRectModifier(cornerRadius: cornerRadius, tint: tint, interactive: interactive, clear: clear))
+    }
+
+    func liquidGlassConcentric(
+        minimum: CGFloat = OSCorners.current.hud,
+        fallbackRadius: CGFloat = OSCorners.current.hud,
+        tint: Color? = nil,
+        interactive: Bool = true,
+        clear: Bool = true
+    ) -> some View {
+        modifier(LiquidGlassConcentricModifier(
+            minimum: minimum,
+            fallbackRadius: fallbackRadius,
+            tint: tint,
+            interactive: interactive,
+            clear: clear
+        ))
+    }
+
+    func concentricSurface<S: ShapeStyle>(
+        minimum: CGFloat,
+        fallbackRadius: CGFloat,
+        fill: Color,
+        border: S,
+        lineWidth: CGFloat = 1,
+        shadowColor: Color = .clear,
+        shadowRadius: CGFloat = 0,
+        shadowY: CGFloat = 0
+    ) -> some View {
+        modifier(ConcentricSurfaceModifier(
+            minimum: minimum,
+            fallbackRadius: fallbackRadius,
+            fill: fill,
+            border: border,
+            lineWidth: lineWidth,
+            shadowColor: shadowColor,
+            shadowRadius: shadowRadius,
+            shadowY: shadowY
+        ))
+    }
+
+    func liquidGlassCircle(
+        tint: Color? = nil,
+        interactive: Bool = true,
+        clear: Bool = true
+    ) -> some View {
+        modifier(LiquidGlassCircleModifier(tint: tint, interactive: interactive, clear: clear))
+    }
+
+    func liquidGlassID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
+        modifier(LiquidGlassIDModifier(id: id, namespace: namespace))
+    }
+
+    func liquidGlassButton(prominent: Bool = false, tint: Color? = nil) -> some View {
+        modifier(LiquidGlassButtonModifier(prominent: prominent, tint: tint))
+    }
+
+    func liquidScrollEdge() -> some View {
+        modifier(LiquidScrollEdgeModifier())
+    }
+}
+
+// MARK: - 液态玻璃状态胶囊
+
+struct LiquidStatusPill: View {
+    let text: String
+    let dot: Color
+    var tint: Color? = nil
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(dot)
+                .frame(width: 7.5, height: 7.5)
+                .shadow(color: dot.opacity(0.75), radius: 5)
+            Text(text)
+                .font(Theme.mono(11.5, .semibold))
+                .foregroundStyle(.primary)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 6.5)
+        .liquidGlassCapsule(tint: tint, interactive: true, clear: true)
+    }
+}
+
+// MARK: - 实时信号条（5 格，语义配色）
 
 struct MiniBars: View {
     let dbm: Int?
+    var active: Bool = true
     var height: CGFloat = 11
 
     private var lit: Int {
         guard let dbm else { return 0 }
-        let t = (Double(dbm) + 95) / 55          // -95…-40 → 0…1
+        let t = (Double(dbm) + 95) / 55
         return max(0, min(5, Int((t * 5).rounded())))
     }
-    private var color: Color {
-        lit >= 4 ? Color(white: 0.90)
-        : lit >= 2 ? Color(white: 0.62)
-        : Color(white: 0.38)
+
+    private var barColor: Color {
+        guard active else { return Theme.ink3 }
+        if lit >= 4 { return Theme.present }
+        if lit >= 2 { return Theme.signal }
+        return Theme.caution
     }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 2) {
             ForEach(0..<5, id: \.self) { i in
                 RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(i < lit ? color : Color.white.opacity(0.14))
-                    .frame(width: 3, height: height * (0.42 + 0.145 * CGFloat(i)))
+                    .fill(i < lit ? barColor : Color.primary.opacity(0.16))
+                    .frame(width: 2.8, height: height * (0.42 + 0.145 * CGFloat(i)))
             }
         }
         .frame(height: height, alignment: .bottom)
-    }
-}
-
-// MARK: - 双手柄区间滑块
-
-/// 一条轨道两个手柄：左边手柄 = 锁屏强度，右边手柄 = 解锁强度。
-/// 中间是死区（不触发任何动作）。
-struct RangeSlider: View {
-    @Binding var low: Int          // 锁屏强度（更弱，dBm 更小）
-    @Binding var high: Int         // 解锁强度（更强，dBm 更大）
-    var bounds: ClosedRange<Int> = -95 ... -40
-    var minGap: Int = 5
-    var onChange: () -> Void = {}
-
-    @State private var dragging: Int? = nil   // 0 = low, 1 = high
-
-    private let knob: CGFloat = 18
-
-    private func ratio(_ v: Int) -> CGFloat {
-        let span = CGFloat(bounds.upperBound - bounds.lowerBound)
-        return CGFloat(v - bounds.lowerBound) / span
-    }
-    private func value(at x: CGFloat, width: CGFloat) -> Int {
-        let r = min(max(0, x / max(1, width)), 1)
-        let span = bounds.upperBound - bounds.lowerBound
-        return bounds.lowerBound + Int((r * CGFloat(span)).rounded())
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width - knob
-            let xLow = ratio(low) * w + knob / 2
-            let xHigh = ratio(high) * w + knob / 2
-
-            ZStack(alignment: .leading) {
-                // 轨道
-                Capsule().fill(.white.opacity(0.10)).frame(height: 6)
-                    .padding(.horizontal, knob / 2)
-
-                // 死区（中间那段）
-                Capsule()
-                    .fill(LinearGradient(
-                        colors: [Color(white: 0.34), Color(white: 0.55), Color(white: 0.88)],
-                        startPoint: .leading, endPoint: .trailing))
-                    .frame(width: max(0, xHigh - xLow), height: 6)
-                    .offset(x: xLow)
-
-                // 手柄
-                ForEach([0, 1], id: \.self) { i in
-                    Circle()
-                        .fill(.white)
-                        .frame(width: knob, height: knob)
-                        .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
-                        .overlay(Circle().strokeBorder(.black.opacity(0.10), lineWidth: 0.5))
-                        .offset(x: (i == 0 ? xLow : xHigh) - knob / 2)
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { g in
-                                    let v = value(at: g.location.x - knob / 2, width: w)
-                                    if i == 0 {
-                                        low = min(v, high - minGap)
-                                    } else {
-                                        high = max(v, low + minGap)
-                                    }
-                                    onChange()
-                                }
-                        )
-                }
-            }
-            .frame(height: knob)
-            .contentShape(Rectangle())
-        }
-        .frame(height: knob)
-        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: low)
-        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: high)
-    }
-}
-
-// MARK: - 强度曲线（60 根柱）
-
-struct SignalGraph: View {
-    let history: [Int?]
-    let unlock: Int
-    let lock: Int
-
-    private func y(_ dbm: Double, _ h: CGFloat) -> CGFloat {
-        let t = (dbm + 100) / 70          // -100…-30
-        return h - CGFloat(max(0, min(1, t))) * h
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let h = geo.size.height
-            let n = max(1, history.count)
-            let slot = geo.size.width / CGFloat(n)
-            let barW = max(1.5, slot * 0.62)
-
-            ZStack(alignment: .topLeading) {
-                // 横向网格
-                ForEach(0..<4, id: \.self) { i in
-                    Rectangle().fill(.white.opacity(0.05)).frame(height: 0.5)
-                        .offset(y: h * CGFloat(i) / 3)
-                }
-                // 阈值虚线
-                ForEach([Double(unlock), Double(lock)], id: \.self) { v in
-                    Path { p in
-                        p.move(to: CGPoint(x: 0, y: y(v, h)))
-                        p.addLine(to: CGPoint(x: geo.size.width, y: y(v, h)))
-                    }
-                    .stroke(style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    .foregroundStyle(v == Double(unlock)
-                                     ? Color(white: 0.88).opacity(0.75)
-                                     : Color(white: 0.38).opacity(0.75))
-                }
-                // 柱子
-                HStack(alignment: .bottom, spacing: slot - barW) {
-                    ForEach(0..<n, id: \.self) { i in
-                        let v = history[i]
-                        let top = v.map { y(Double($0), h) } ?? h
-                        RoundedRectangle(cornerRadius: barW / 2, style: .continuous)
-                            .fill(v == nil ? Color.clear
-                                  : (Double(v!) >= Double(unlock)
-                                     ? Color(white: 0.90)
-                                     : Color(white: 0.55)))
-                            .frame(width: barW, height: max(1.5, h - top))
-                    }
-                }
-            }
-        }
     }
 }

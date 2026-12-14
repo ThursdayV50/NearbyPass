@@ -3,12 +3,107 @@
 // 菜单只构建一次，之后只改标题与勾选状态。
 // （每秒重建 NSMenu 会产生大量临时对象，是本进程内存的主要来源之一。）
 import AppKit
+import CoreText
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+private enum MenuBarIcon {
+    enum Kind: Equatable {
+        case present, deadzone, idle, paused
+    }
+
+    static let font: NSFont = {
+        let base = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let rounded = base.fontDescriptor.withDesign(.rounded) ?? base.fontDescriptor
+        let mono = rounded.addingAttributes([
+            .featureSettings: [[
+                NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
+                NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector
+            ]]
+        ])
+        return NSFont(descriptor: mono, size: 12)
+            ?? NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    }()
+
+    private static let cache: [Kind: NSImage] = [
+        .present:  render(.present),
+        .deadzone: render(.deadzone),
+        .idle:     render(.idle),
+        .paused:   render(.paused),
+    ]
+
+    static func image(for kind: Kind) -> NSImage {
+        cache[kind] ?? render(kind)
+    }
+
+    /// 圆润的原生菜单栏模板图标（全圆弧 + 圆端帽，零尖角，自动适配浅/深色与 Liquid Glass 菜单栏）
+    private static func render(_ kind: Kind) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            let c = CGPoint(x: rect.midX, y: rect.midY)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            func fillCircle(radius: CGFloat, alpha: CGFloat) {
+                ctx.setFillColor(NSColor.black.withAlphaComponent(alpha).cgColor)
+                ctx.fillEllipse(in: CGRect(x: c.x - radius, y: c.y - radius,
+                                           width: radius * 2, height: radius * 2))
+            }
+
+            func strokeArc(radius: CGFloat, startDeg: CGFloat, endDeg: CGFloat, width: CGFloat, alpha: CGFloat) {
+                ctx.setStrokeColor(NSColor.black.withAlphaComponent(alpha).cgColor)
+                ctx.setLineWidth(width)
+                ctx.addArc(center: c, radius: radius,
+                           startAngle: startDeg * .pi / 180,
+                           endAngle: endDeg * .pi / 180,
+                           clockwise: false)
+                ctx.strokePath()
+            }
+
+            switch kind {
+            case .present:
+                fillCircle(radius: 2.35, alpha: 1.0)
+                strokeArc(radius: 4.9, startDeg: -38, endDeg: 38, width: 1.55, alpha: 0.92)
+                strokeArc(radius: 4.9, startDeg: 142, endDeg: 218, width: 1.55, alpha: 0.92)
+                strokeArc(radius: 7.35, startDeg: -42, endDeg: 42, width: 1.55, alpha: 0.65)
+                strokeArc(radius: 7.35, startDeg: 138, endDeg: 222, width: 1.55, alpha: 0.65)
+
+            case .deadzone:
+                fillCircle(radius: 2.25, alpha: 0.92)
+                strokeArc(radius: 5.2, startDeg: -40, endDeg: 40, width: 1.55, alpha: 0.68)
+                strokeArc(radius: 5.2, startDeg: 140, endDeg: 220, width: 1.55, alpha: 0.68)
+
+            case .idle:
+                ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.68).cgColor)
+                ctx.setLineWidth(1.6)
+                ctx.strokeEllipse(in: CGRect(x: c.x - 4.5, y: c.y - 4.5, width: 9.0, height: 9.0))
+                fillCircle(radius: 1.45, alpha: 0.45)
+
+            case .paused:
+                ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.78).cgColor)
+                ctx.setLineWidth(1.5)
+                ctx.strokeEllipse(in: CGRect(x: c.x - 6.4, y: c.y - 6.4, width: 12.8, height: 12.8))
+                ctx.setFillColor(NSColor.black.withAlphaComponent(0.88).cgColor)
+                let leftBar = CGPath(roundedRect: CGRect(x: c.x - 2.9, y: c.y - 2.9, width: 2.1, height: 5.8),
+                                     cornerWidth: 1.05, cornerHeight: 1.05, transform: nil)
+                let rightBar = CGPath(roundedRect: CGRect(x: c.x + 0.8, y: c.y - 2.9, width: 2.1, height: 5.8),
+                                      cornerWidth: 1.05, cornerHeight: 1.05, transform: nil)
+                ctx.addPath(leftBar)
+                ctx.addPath(rightBar)
+                ctx.fillPath()
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusItem: NSStatusItem!
     private var statusTimer: Timer?
     private var activityToken: NSObjectProtocol?
+    private var lastMenuIconKind: MenuBarIcon.Kind?
 
     // 动态菜单项
     private var presenceItem: NSMenuItem!
@@ -30,7 +125,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled],
             reason: "锁屏后仍需持续采样蓝牙信号以判断人是否在附近")
-        Log.info("辅助功能权限: \(AX.isTrusted ? "已授权" : "未授权")；密码: \(KeychainStore.shared.hasPassword() ? "已保存" : "未设置")")
+        // 启动时只读一次密码：既是为了登记日志脱敏，也是钥匙串的「热身」。
+        // 任何授权框都发生在用户已登录、屏幕未锁的时候；锁屏自动解锁时就不再需要交互。
+        let storedPassword = KeychainStore.shared.load()
+        if let pw = storedPassword {
+            Log.shared.registerSecret(pw)
+        }
+        Log.info("辅助功能权限: \(AX.isTrusted ? "已授权" : "未授权")；密码: \(storedPassword != nil ? "已保存" : "未设置")")
 
         applyMenuBarVisibility()
 
@@ -39,14 +140,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(showSettingsFromOutside),
             name: NSNotification.Name("com.lcg.nearbypass.showSettings"), object: nil)
 
-        if let pw = KeychainStore.shared.load() {
-            Log.shared.registerSecret(pw)
-        }
-
         PresenceMonitor.shared.onUpdate = { [weak self] in
             self?.refreshStatus()
         }
-        PresenceMonitor.shared.onBLEPresenceChange = LockReasonTracker.shared.onPresenceChange
+        PresenceMonitor.shared.onSignalPresenceChange = LockReasonTracker.shared.onPresenceChange
         PresenceMonitor.shared.onPresenceChange = { [weak self] _ in
             self?.refreshStatus()
         }
@@ -56,12 +153,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         SessionMonitor.shared.onLock = {
             LockReasonTracker.shared.evaluateOnLock(
-                nowPresence: PresenceMonitor.shared.blePresence
+                nowPresence: PresenceMonitor.shared.signalPresence
             )
             AutoUnlockHandler.shared.onSessionLocked()
         }
         SessionMonitor.shared.start()
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(endTestBeforeSleep(_:)),
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep(_:)),
             name: NSWorkspace.willSleepNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake(_:)),
             name: NSWorkspace.didWakeNotification, object: nil)
@@ -112,9 +209,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func endTestBeforeSleep(_ notification: Notification) {
+    @objc private func willSleep(_ notification: Notification) {
         PresenceMonitor.shared.setClassicSleeping(true)
-        BroadcastTest.shared.finish("Mac 进入睡眠")
     }
 
     @objc private func didWake(_ notification: Notification) {
@@ -148,16 +244,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
+            lastMenuIconKind = nil
             Log.info("菜单栏图标已隐藏")
         }
     }
 
     private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "●"
-        statusItem.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        if let button = statusItem.button {
+            button.image = MenuBarIcon.image(for: .idle)
+            button.imagePosition = .imageLeading
+            button.title = ""
+            button.font = MenuBarIcon.font
+            lastMenuIconKind = .idle
+        }
 
         let menu = NSMenu()
+        menu.delegate = self
 
         presenceItem = makeItem("状态：● 未知", nil)
         presenceItem.isEnabled = false
@@ -193,6 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         menu.addItem(makeItem("设置…", #selector(openSettings), ","))
+        menu.addItem(makeItem("使用教程…", #selector(openTutorial)))
         menu.addItem(makeItem("权限自检…", #selector(showDiagnostics)))
         menu.addItem(makeItem("检查更新…", #selector(checkUpdate)))
         menu.addItem(makeItem("查看日志", #selector(openLog)))
@@ -207,31 +311,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
-    private var isInstalled: Bool {
-        Bundle.main.bundleURL.standardizedFileURL.path == "/Applications/NearbyPass.app"
+    private let isInstalled: Bool = Bundle.main.bundleURL.standardizedFileURL.path == "/Applications/NearbyPass.app"
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshMenuItems()
     }
 
     private func refreshStatus() {
         let p = PresenceMonitor.shared
         let s = Settings.shared
 
-        var title = p.presence.symbol
+        let iconKind: MenuBarIcon.Kind
         if s.paused {
-            title = "‖"
-        } else if let r = p.bestTrustedRSSI() {
-            title += " \(r)"
-        }
-        if let button = statusItem?.button, button.title != title {
-            button.title = title
+            iconKind = .paused
+        } else {
+            switch p.presence {
+            case .present:  iconKind = .present
+            case .deadzone: iconKind = .deadzone
+            case .absent, .unknown: iconKind = .idle
+            }
         }
 
+        let bestRSSI = s.paused ? nil : p.bestTrustedRSSI()
+        let rssiText = bestRSSI.map { " \($0)" } ?? ""
+
+        if let button = statusItem?.button {
+            if lastMenuIconKind != iconKind {
+                button.image = MenuBarIcon.image(for: iconKind)
+                lastMenuIconKind = iconKind
+            }
+            if button.title != rssiText {
+                button.title = rssiText
+            }
+            let tip = s.paused
+                ? "NearbyPass · 已暂停"
+                : (bestRSSI.map { "NearbyPass · \(p.presence.rawValue) · \($0) dBm" }
+                   ?? "NearbyPass · \(p.presence.rawValue)")
+            if button.toolTip != tip {
+                button.toolTip = tip
+            }
+        }
+    }
+
+    /// 仅在点开菜单栏下拉菜单时更新菜单项与系统登录项 IPC 状态，避免后台每秒做无谓主线程 IPC
+    private func refreshMenuItems() {
         guard statusItem != nil else { return }
+        let p = PresenceMonitor.shared
+        let s = Settings.shared
+
         presenceItem.title = "状态：\(p.presence.symbol) \(p.presence.rawValue)"
         sessionItem.title = "会话：\(SessionMonitor.shared.state.rawValue)"
         if let r = p.bestTrustedRSSI() {
             rssiItem.title = "信号：\(r) dBm（解锁 ≥\(s.unlockThreshold) / 锁屏 ≤\(s.lockThreshold)）"
         } else if s.trustedDeviceIDs.contains(where: ClassicObservation.isClassic) {
-            rssiItem.title = "经典蓝牙按可达性判断 · 当前无 BLE 强度读数"
+            rssiItem.title = "经典蓝牙按可达性判断 · 等待连接或信号读数"
         } else if s.isConfigured {
             rssiItem.title = "信号：无（信任设备当前无广播）"
         } else {
@@ -290,6 +423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated { SettingsWindow.shared.show() }
     }
 
+    @objc private func openTutorial() {
+        MainActor.assumeIsolated { TutorialWindow.shared.show() }
+    }
+
     @objc private func installToApplications() {
         let src = Bundle.main.bundleURL
         let dst = URL(fileURLWithPath: "/Applications/NearbyPass.app")
@@ -327,7 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .unsupported: bt = "❌ 不支持"
         default: bt = "⏳ \(PresenceMonitor.shared.bluetoothState.rawValue)"
         }
-        let pw = KeychainStore.shared.hasPassword() ? "✅ 已保存" : "❌ 未设置"
+        let pw = KeychainStore.shared.hasPassword() ? "✅ 已保存（登录钥匙串）" : "❌ 未设置"
         let cfg = Settings.shared.isConfigured ? "✅ 已配置" : "❌ 未配置"
 
         let alert = NSAlert()

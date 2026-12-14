@@ -28,27 +28,27 @@ final class TutorialWindow: NSObject, NSWindowDelegate {
     }
 
     private func build() {
+        let size = NSSize(width: 740, height: 540)
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 500),
+            contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         w.title = "欢迎使用 NearbyPass"
-        w.appearance = NSAppearance(named: .aqua)
         w.isReleasedWhenClosed = false
         w.delegate = self
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
         w.isMovableByWindowBackground = true
-        w.backgroundColor = NSColor(srgbRed: 0.925, green: 0.937, blue: 0.941, alpha: 1)
+        w.backgroundColor = .clear
         w.isOpaque = false
         let host = NSHostingView(rootView: TutorialView { [weak self] in
             self?.finish()
         })
-        host.frame = NSRect(x: 0, y: 0, width: 660, height: 500)
+        host.frame = NSRect(origin: .zero, size: size)
         w.contentView = host
-        w.setContentSize(NSSize(width: 660, height: 500))
+        w.setContentSize(size)
         w.center()
         window = w
 

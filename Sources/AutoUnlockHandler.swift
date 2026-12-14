@@ -10,6 +10,7 @@ import Foundation
 import CoreGraphics
 import Carbon.HIToolbox
 import IOKit.pwr_mgt
+import Security
 
 final class AutoUnlockHandler {
 
@@ -77,7 +78,7 @@ final class AutoUnlockHandler {
 
     private func tick() {
         let s = Settings.shared
-        guard s.autoUnlockEnabled, !s.automationPaused else { reset(); return }
+        guard s.autoUnlockEnabled, !s.paused else { reset(); return }
         guard SessionMonitor.shared.state == .locked else { reset(); return }
         guard !attemptedThisSession, !passwordSuspect, !gaveUpThisSession, !busy else { return }
 
@@ -87,10 +88,13 @@ final class AutoUnlockHandler {
         // 中间这段拿到的是空值。这里如果清零，等于把已经等的秒数抹掉——
         // 「强信号 1 秒」会被反复重置，实际要等五六秒才触发。
         guard let rssi = PresenceMonitor.shared.liveRSSI(primary) else {
-            // 只容忍广播间隙。真的很久没有消息（人走了）就作废，免得带着
+            // 只容忍广播/探测间隙。真的很久没有消息（人走了）就作废，免得带着
             // 一小时前的计时回来，一露头就解锁。
-            if let d = PresenceMonitor.shared.device(primary),
-               Date().timeIntervalSince(d.lastSeen) > 8 {
+            if let lastSeen = PresenceMonitor.shared.lastSignalDate(primary) {
+                if Date().timeIntervalSince(lastSeen) > 8 {
+                    reset()
+                }
+            } else {
                 reset()
             }
             return
@@ -104,7 +108,7 @@ final class AutoUnlockHandler {
         /// presence 已经用 5dBm 迟滞带判过一轮，这里再要求"在场"是为了对齐两条判据：
         /// 迟滞带允许 ema 停在 [-65,-60) 仍算「离开」，而 F2 用的是取整后的 -60，
         /// 于是自动锁屏后可能立刻又被解开。要求 .present 后两条判据在同一时刻翻转。
-        guard PresenceMonitor.shared.blePresence == .present else {
+        guard PresenceMonitor.shared.signalPresence == .present else {
             reset()
             return
         }
@@ -152,7 +156,15 @@ final class AutoUnlockHandler {
 
     private func fire() {
         guard let password = KeychainStore.shared.load() else {
-            Log.error("未设置密码，无法自动解锁")
+            if KeychainStore.shared.lastStatus == errSecInteractionNotAllowed {
+                // 钥匙串项还没被本次运行信任（例如刚换了签名），锁屏时没人能点授权框。
+                // 不做任何重试，只提示用户手动解锁后去设置里放行一次。
+                Log.error("钥匙串拒绝读取密码，自动解锁无法进行")
+                Notifier.post(title: "自动解锁未完成",
+                              body: "系统钥匙串拒绝了密码读取，请手动解锁；解锁后打开 NearbyPass，在提示里选「始终允许」。")
+            } else {
+                Log.error("未设置密码，无法自动解锁")
+            }
             attemptedThisSession = true
             return
         }
@@ -198,7 +210,7 @@ final class AutoUnlockHandler {
         let screenSaver = screensaverRunning()
         if screenSaver { Log.info("检测到屏保正在运行，先退出屏保") }
         nudgeUserInput()
-        var fieldDeadline = Date().addingTimeInterval((screenSaver ? 8 : 6) + Double(transientRetries) * 4)
+        let fieldDeadline = Date().addingTimeInterval((screenSaver ? 8 : 6) + Double(transientRetries) * 4)
 
         findSecureField(pids: pids, deadline: fieldDeadline) { [weak self] found in
             guard let self = self else { return }

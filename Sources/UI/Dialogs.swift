@@ -14,7 +14,7 @@ enum Dialogs {
         case .unsupported:  bt = "不支持"
         default:            bt = "状态 \(PresenceMonitor.shared.bluetoothState.rawValue)"
         }
-        let pw = KeychainStore.shared.hasPassword() ? "已设置" : "未设置"
+        let pw = KeychainStore.shared.hasPassword() ? "已设置（登录钥匙串）" : "未设置"
         let dev = Settings.shared.isConfigured
             ? "\(Settings.shared.trustedDeviceIDs.count) 个" : "未配置"
 

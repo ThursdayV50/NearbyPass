@@ -124,22 +124,14 @@ final class ConfirmPanel {
         p.hasShadow = true
         p.animationBehavior = .utilityWindow
 
-        let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        bg.material = .hudWindow
-        bg.blendingMode = .behindWindow
-        bg.state = .active
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = 20
-        bg.layer?.cornerCurve = .continuous
-        bg.layer?.masksToBounds = true
-        bg.layer?.borderWidth = 1
-        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        container.autoresizingMask = [.width, .height]
 
         // ── 图标（SF Symbol，系统共享缓存）
         let iconSize: CGFloat = 44
         let iconBox = NSView(frame: NSRect(x: 24, y: h - 24 - iconSize, width: iconSize, height: iconSize))
         iconBox.wantsLayer = true
-        iconBox.layer?.cornerRadius = 11
+        iconBox.layer?.cornerRadius = OSCorners.current.inset
         iconBox.layer?.cornerCurve = .continuous
         iconBox.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
 
@@ -223,18 +215,41 @@ final class ConfirmPanel {
         cancel.frame = NSRect(x: w - 24 - allowW - 8 - cancelW, y: 15, width: cancelW, height: btnH)
         self.cancelButton = cancel
 
-        bg.addSubview(iconBox)
-        bg.addSubview(title)
-        bg.addSubview(hint)
-        bg.addSubview(dev)
-        bg.addSubview(bars)
-        bg.addSubview(dBm)
-        bg.addSubview(sep)
-        bg.addSubview(count)
-        bg.addSubview(status)
-        bg.addSubview(cancel)
-        bg.addSubview(allow)
-        p.contentView = bg
+        container.addSubview(iconBox)
+        container.addSubview(title)
+        container.addSubview(hint)
+        container.addSubview(dev)
+        container.addSubview(bars)
+        container.addSubview(dBm)
+        container.addSubview(sep)
+        container.addSubview(count)
+        container.addSubview(status)
+        container.addSubview(cancel)
+        container.addSubview(allow)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+            glass.style = .clear
+            glass.cornerRadius = OSCorners.current.confirmPanel
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            glass.contentView = container
+            p.contentView = glass
+        } else {
+            let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+            bg.material = .hudWindow
+            bg.blendingMode = .behindWindow
+            bg.state = .active
+            bg.wantsLayer = true
+            bg.layer?.cornerRadius = OSCorners.current.confirmPanel
+            bg.layer?.cornerCurve = .continuous
+            bg.layer?.masksToBounds = true
+            bg.layer?.borderWidth = 1
+            bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+            bg.addSubview(container)
+            p.contentView = bg
+        }
 
         NSApp.activate(ignoringOtherApps: true)
         p.alphaValue = 0

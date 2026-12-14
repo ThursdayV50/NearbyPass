@@ -22,6 +22,8 @@ struct DeviceReading {
     var history: [Int?]            // 最近 60 秒，每秒一个采样；nil = 该秒无信号
     /// 广播里出现过的服务号（小写），用来判断这是手机/手环还是鼠标键盘
     var serviceUUIDs: Set<String> = []
+    /// 厂商自定义广播数据（用于识别 Find My / AirPods / Windows PC 等常见噪声）
+    var manufacturerData: Data? = nil
 }
 
 /// 在场状态（四态，含死区）
@@ -41,6 +43,24 @@ enum PresenceState: String {
         case .unknown:  return "●"
         }
     }
+
+    var asCombined: ClassicCombinedPresence {
+        switch self {
+        case .present:  return .present
+        case .deadzone: return .deadzone
+        case .absent:   return .absent
+        case .unknown:  return .unknown
+        }
+    }
+
+    init(_ combined: ClassicCombinedPresence) {
+        switch combined {
+        case .present:  self = .present
+        case .deadzone: self = .deadzone
+        case .absent:   self = .absent
+        case .unknown:  self = .unknown
+        }
+    }
 }
 
 final class PresenceMonitor: NSObject {
@@ -58,6 +78,9 @@ final class PresenceMonitor: NSObject {
     private let presenceWindow: TimeInterval = 45
     /// 超过这个秒数完全没收到任何广播，判定为离开（关机 / 走远到扫不到）。
     let staleThreshold: TimeInterval = 60
+    /// 未信任且没有可读名称的 BLE 广播：过远（隔壁/楼道）不收录，短暂静默后尽快清理
+    private let unnamedMinRSSI = -80
+    private let unnamedExpireAge: TimeInterval = 30
 
     /// 启动/新勾选设备后的「宽限期」：这段时间内没见过广播仍算「未知」，
     /// 给蓝牙扫描留出时间，避免一启动就判离开而触发锁屏。
@@ -82,9 +105,13 @@ final class PresenceMonitor: NSObject {
     private var nameFailed: Set<String> = []           // 读失败过的不再自动重试
 
     let classicLookup = ClassicNameLookup()
+    private let classicProbe = ClassicProbe()
     private(set) var classicObservations: [String: ClassicObservation] = [:]
-    private var nextInquiry: TimeInterval = 0
+    private(set) var classicSignals: [String: ClassicSignal] = [:]
+    private(set) var classicConnected: Set<String> = []
+    private var nextClassicProbe: TimeInterval = 0
     private var classicSleeping = false
+    private var lastDiscoverNotify: TimeInterval = 0
     private var searchTargets: Set<String>?
     private var attemptedNames: Set<String> = []
     private var activeSearchRead: String?
@@ -93,10 +120,12 @@ final class PresenceMonitor: NSObject {
     var identifyingNames: Bool { searchTargets != nil }
 
     private(set) var bluetoothState: CBManagerState = .unknown
-    private(set) var blePresence: PresenceState = .unknown {
-        didSet { if oldValue != blePresence { onBLEPresenceChange?(blePresence) } }
+    /// 所有带真实 RSSI 读数的信任设备（BLE + 已连接且有 rawRSSI 的经典蓝牙）的在场状态。
+    /// 自动解锁、弹窗填密与手动锁屏保护都基于此状态，保证有真实距离强度把关。
+    private(set) var signalPresence: PresenceState = .unknown {
+        didSet { if oldValue != signalPresence { onSignalPresenceChange?(signalPresence) } }
     }
-    var onBLEPresenceChange: ((PresenceState) -> Void)?
+    var onSignalPresenceChange: ((PresenceState) -> Void)?
     private(set) var presence: PresenceState = .unknown
 
     /// 设备表或 RSSI 发生变化（主线程）
@@ -106,13 +135,11 @@ final class PresenceMonitor: NSObject {
 
     private override init() {
         super.init()
-        classicLookup.onResponse = { [weak self] id in self?.receiveClassic(id) }
-        classicLookup.onWatchEnd = { [weak self] missed, completed in
-            guard let self else { return }
-            for id in missed {
-                if completed { self.classicObservations[id]?.completeWithoutResponse(at: BroadcastTest.now) }
-                else { self.classicObservations[id]?.interrupt() }
-            }
+        classicLookup.onDevicesChanged = { [weak self] in
+            self?.onUpdate?()
+        }
+        classicProbe.onResult = { [weak self] id, outcome in
+            self?.handleClassicProbe(id: id, outcome: outcome)
         }
         central = CBCentralManager(
             delegate: self,
@@ -151,6 +178,18 @@ final class PresenceMonitor: NSObject {
         // 但安卓广播名常是随机串，这时要用 peripheral.name（系统蓝牙列表显示的那份
         // bluetoothd 缓存名）补位，不能让随机串把它盖成"未知设备"。
         if let a = Settings.shared.alias(id) { return a }
+        if ClassicObservation.isClassic(id) {
+            if let item = classicLookup.device(forID: id), !item.name.isEmpty, item.name != item.id {
+                return item.name
+            }
+            if let l = Settings.shared.learnedName(id) { return l }
+            if let devName = ClassicNameLookup.resolveDevice(address: ClassicObservation.address(id))?
+                .name?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !devName.isEmpty {
+                return devName
+            }
+            return "经典蓝牙 · " + String(ClassicObservation.address(id).suffix(5))
+        }
         if let d = devices[id] {
             if Self.isHumanName(d.name) { return d.name }
             if let pn = d.peripheralName, Self.isHumanName(pn) { return pn }
@@ -162,6 +201,7 @@ final class PresenceMonitor: NSObject {
 
     /// 名字是否还是占位（用于界面配色与"命名"按钮）
     func isUnknownName(_ id: String) -> Bool {
+        if ClassicObservation.isClassic(id) { return false }
         if Settings.shared.alias(id) != nil { return false }
         if let d = devices[id], Self.isHumanName(d.name) || (d.peripheralName.map(Self.isHumanName) ?? false) {
             return false
@@ -191,6 +231,7 @@ final class PresenceMonitor: NSObject {
     /// One finite pass, independent of the trust list and any presence thresholds.
     func identifyNames() {
         guard bluetoothState == .poweredOn, !identifyingNames else { return }
+        classicProbe.cancelAll()
         searchTargets = Set(devices.keys.filter(isUnknownName))
         attemptedNames = []
         nameSearchStatus = "正在通过经典蓝牙查询设备名称…"
@@ -288,22 +329,87 @@ final class PresenceMonitor: NSObject {
 
     func device(_ id: String) -> DeviceReading? { devices[id] }
 
-    /// 设备当前是否新鲜（5 秒内有过广播）
+    /// 设备当前是否新鲜（freshWindow 内有过 BLE 广播或经典蓝牙信号读数）
     func isFresh(_ id: String) -> Bool {
+        if ClassicObservation.isClassic(id) {
+            guard let s = classicSignals[id] else { return false }
+            return Date().timeIntervalSince(s.lastSeen) < freshWindow
+        }
         guard let d = devices[id] else { return false }
         return Date().timeIntervalSince(d.lastSeen) < freshWindow
     }
 
     /// 设备类别：决定它该不该出现在「设备」列表里（鼠标键盘不能代表"人在场"）
     func kind(_ id: String) -> DeviceKind {
+        if ClassicObservation.isClassic(id) {
+            if let item = classicLookup.device(forID: id) {
+                let classified = DeviceClassifier.classifyClassic(
+                    name: displayName(id),
+                    majorClass: item.majorClass,
+                    minorType: item.minorType
+                )
+                if classified != .unknown { return classified }
+                if item.isPhone { return .wearable }
+                return .unknown
+            }
+            return DeviceClassifier.classifyClassic(name: displayName(id))
+        }
         guard let d = devices[id] else { return .unknown }
-        return DeviceClassifier.classify(name: displayName(id), serviceUUIDs: d.serviceUUIDs)
+        return DeviceClassifier.classify(
+            name: displayName(id),
+            serviceUUIDs: d.serviceUUIDs,
+            manufacturerData: d.manufacturerData
+        )
     }
 
-    /// 某设备当前可用的平滑 RSSI；不新鲜则返回 nil
+    /// 某设备当前可用的平滑 RSSI；不新鲜则返回 nil（兼容 BLE 与经典蓝牙）
     func liveRSSI(_ id: String) -> Int? {
+        if ClassicObservation.isClassic(id) {
+            guard let s = classicSignals[id], isFresh(id) else { return nil }
+            return Int(s.emaRSSI.rounded())
+        }
         guard let d = devices[id], isFresh(id) else { return nil }
         return Int(d.emaRSSI.rounded())
+    }
+
+    /// 界面显示的信号值：新鲜时用原始值，未超过 staleThreshold 时用平滑值
+    func displayRSSI(_ id: String) -> Int? {
+        if ClassicObservation.isClassic(id) {
+            guard let s = classicSignals[id] else { return nil }
+            let age = Date().timeIntervalSince(s.lastSeen)
+            if age < freshWindow { return s.rawRSSI }
+            return age < staleThreshold ? Int(s.emaRSSI.rounded()) : nil
+        }
+        guard let d = devices[id] else { return nil }
+        let age = Date().timeIntervalSince(d.lastSeen)
+        if age < freshWindow { return d.rawRSSI }
+        return age < staleThreshold ? Int(d.emaRSSI.rounded()) : nil
+    }
+
+    /// 上次收到有效 RSSI 读数的时间（兼容 BLE 与经典蓝牙）
+    func lastSignalDate(_ id: String) -> Date? {
+        if ClassicObservation.isClassic(id) { return classicSignals[id]?.lastSeen }
+        return devices[id]?.lastSeen
+    }
+
+    /// 最近 60 秒信号历史（兼容 BLE 与经典蓝牙）
+    func history(for id: String) -> [Int?] {
+        if ClassicObservation.isClassic(id) {
+            return classicSignals[id]?.history ?? Array(repeating: nil, count: historyLength)
+        }
+        return devices[id]?.history ?? Array(repeating: nil, count: historyLength)
+    }
+
+    /// 这台设备是否可作为「解锁主设备」（所有 BLE 设备 + 已配对/有信号读数的经典蓝牙设备）
+    func canUseAsPrimary(_ id: String) -> Bool {
+        if !ClassicObservation.isClassic(id) { return true }
+        if classicSignals[id] != nil { return true }
+        if classicLookup.device(forID: id)?.paired == true { return true }
+        return ClassicNameLookup.resolveDevice(address: ClassicObservation.address(id))?.isPaired() == true
+    }
+
+    func isClassicConnected(_ id: String) -> Bool {
+        classicConnected.contains(id)
     }
 
     /// 信任设备中最强的实时 RSSI（用于菜单栏显示）
@@ -318,18 +424,16 @@ final class PresenceMonitor: NSObject {
 
     var isConfigured: Bool { !Settings.shared.trustedDeviceIDs.isEmpty }
 
-    /// Only user-selected addresses (including the temporary trial target) are monitored.
+    /// Only user-selected classic addresses are monitored.
     func syncClassicTargets() {
-        var targets = Set(Settings.shared.trustedDeviceIDs.filter(ClassicObservation.isClassic))
-        if let trial = BroadcastTest.shared.trial, trial.isRunning,
-           let id = trial.targetID, ClassicObservation.isClassic(id) { targets.insert(id) }
+        let targets = Set(Settings.shared.trustedDeviceIDs.filter(ClassicObservation.isClassic))
         guard Set(classicObservations.keys) != targets else { return }
-        classicLookup.stopWatching()
+        classicProbe.cancelAll()
         classicObservations = classicObservations.filter { targets.contains($0.key) }
         for id in targets where classicObservations[id] == nil {
             classicObservations[id] = ClassicObservation()
         }
-        nextInquiry = 0
+        nextClassicProbe = 0
     }
 
     func setClassicSleeping(_ sleeping: Bool) {
@@ -338,35 +442,102 @@ final class PresenceMonitor: NSObject {
     }
 
     private func clearClassicEvidence() {
-        classicLookup.stopWatching()
+        classicProbe.cancelAll()
         classicObservations.removeAll()
-        nextInquiry = 0
+        classicSignals.removeAll()
+        classicConnected.removeAll()
+        nextClassicProbe = 0
     }
 
-    private func receiveClassic(_ id: String) {
+    private func recordClassicRSSI(_ id: String, rssi: Int, at now: Date) {
+        if var existing = classicSignals[id] {
+            existing.update(rssi: rssi, at: now, alpha: alpha, resetAfter: freshWindow)
+            classicSignals[id] = existing
+        } else {
+            classicSignals[id] = ClassicSignal(rssi: rssi, at: now, historyLength: historyLength)
+            Log.debug("经典蓝牙读到信号 \(displayName(id)) rssi=\(rssi)")
+        }
+    }
+
+    private func receiveClassic(_ id: String, rssi: Int?) {
         guard bluetoothState == .poweredOn, !classicSleeping, classicObservations[id] != nil else { return }
-        classicObservations[id]?.receive(at: BroadcastTest.now)
-        BroadcastTest.shared.receive(id: id)
+        classicObservations[id]?.receive(at: ClassicObservation.now)
+        if let rssi, let valid = ClassicSignal.validRSSI(rssi) {
+            recordClassicRSSI(id, rssi: valid, at: Date())
+        }
+    }
+
+    private func handleClassicProbe(id: String, outcome: ClassicProbe.Outcome) {
+        guard bluetoothState == .poweredOn, !classicSleeping, classicObservations[id] != nil else { return }
+        switch outcome {
+        case .connected(let rssi):
+            classicConnected.insert(id)
+            receiveClassic(id, rssi: rssi)
+        case .reachable:
+            receiveClassic(id, rssi: nil)
+        case .missed:
+            classicConnected.remove(id)
+            classicObservations[id]?.completeWithoutResponse(at: ClassicObservation.now)
+        case .interrupted:
+            classicObservations[id]?.interrupt()
+        }
+        recomputePresence()
+        onUpdate?()
     }
 
     private func sampleClassic() {
         guard !classicSleeping, bluetoothState == .poweredOn else { return }
         syncClassicTargets()
-        guard !classicObservations.isEmpty else { return }
+        if tickCount % 15 == 0 {
+            classicLookup.refreshPairedDevices(includeSystemProfiler: false)
+        }
+
+        let nowDate = Date()
+        var stillConnected = Set<String>()
         var disconnected = Set<String>()
+
+        // 单次获取系统已配对设备映射表，避免在循环里每秒多次同步调用 IOBluetoothDevice.pairedDevices() IPC
+        var pairedByAddr: [String: IOBluetoothDevice] = [:]
+        if let rawPaired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] {
+            for dev in rawPaired {
+                guard let rawAddr = dev.addressString else { continue }
+                pairedByAddr[ClassicObservation.normalizeAddress(rawAddr)] = dev
+            }
+        }
+
+        // 对系统里本就处于已连接状态的配对设备，只被动读取 rawRSSI（不向未勾选设备发起连接）
+        for item in classicLookup.devices where item.paired {
+            let id = ClassicObservation.deviceID(item.id)
+            guard classicObservations[id] == nil else { continue }
+            if let device = pairedByAddr[item.id], device.isConnected() {
+                stillConnected.insert(id)
+                if let rssi = ClassicProbe.liveRawRSSI(device) {
+                    recordClassicRSSI(id, rssi: rssi, at: nowDate)
+                }
+            }
+        }
+
         for id in Array(classicObservations.keys) {
-            let device = IOBluetoothDevice(addressString: ClassicObservation.address(id))
-            if device?.isConnected() == true {
-                classicLookup.noteConnected(id)
-                receiveClassic(id)
+            let addr = ClassicObservation.normalizeAddress(ClassicObservation.address(id))
+            let device = pairedByAddr[addr] ?? IOBluetoothDevice(addressString: addr)
+            if let device, device.isConnected() {
+                stillConnected.insert(id)
+                receiveClassic(id, rssi: ClassicProbe.liveRawRSSI(device))
             } else {
                 disconnected.insert(id)
             }
         }
-        let now = BroadcastTest.now
-        if !disconnected.isEmpty, now >= nextInquiry, !classicLookup.isBusy {
-            nextInquiry = now + ClassicObservation.interval
-            classicLookup.start(watching: disconnected)
+        classicConnected = stillConnected
+
+        guard !disconnected.isEmpty, !classicLookup.isSearching, !classicProbe.isBusy else { return }
+        let now = ClassicObservation.now
+        let interval = ClassicProbePolicy.interval(screenLocked: SessionMonitor.screenIsLocked)
+        if nextClassicProbe > now + interval {
+            nextClassicProbe = now + interval
+        }
+        if now >= nextClassicProbe {
+            nextClassicProbe = now + interval
+            classicProbe.probe(ids: disconnected)
         }
     }
 
@@ -377,10 +548,12 @@ final class PresenceMonitor: NSObject {
         let trustedNow = Set(Settings.shared.trustedDeviceIDs)
         for (id, var d) in devices {
             let age = now.timeIntervalSince(d.lastSeen)
-            // 长时间没广播、又不是信任设备 → 直接从列表里移除。
-            // 否则关掉手机蓝牙后，那个旧信号会一直挂在列表上误导人。
-            if age > 150, !trustedNow.contains(id) {
+            // 长时间没广播、又不是信任设备 → 直接从列表里移除；
+            // 未命名广播过期时间更短（30 秒），避免路过/随机轮换的匿名设备越攒越多。
+            let expireAge: TimeInterval = isUnknownName(id) ? unnamedExpireAge : 150
+            if age > expireAge, !trustedNow.contains(id) {
                 devices.removeValue(forKey: id)
+                peripherals.removeValue(forKey: id)
                 continue
             }
             let fresh = age < freshWindow
@@ -392,6 +565,15 @@ final class PresenceMonitor: NSObject {
         }
         updateNameSearch()
         sampleClassic()
+        for (id, var s) in classicSignals {
+            let age = now.timeIntervalSince(s.lastSeen)
+            if age > 150, !trustedNow.contains(id), classicObservations[id] == nil {
+                classicSignals.removeValue(forKey: id)
+                continue
+            }
+            s.appendHistory(at: now, freshWindow: freshWindow, limit: historyLength)
+            classicSignals[id] = s
+        }
         recomputePresence()
 
         // 锁屏时每 15 秒打一次心跳，方便排查锁屏后蓝牙是否还在采样；
@@ -399,7 +581,17 @@ final class PresenceMonitor: NSObject {
         let locked = SessionMonitor.screenIsLocked
         if tickCount % (locked ? 15 : 300) == 0 {
             let sid = Settings.shared.primaryDeviceID ?? Settings.shared.trustedDeviceIDs.first
-            if let sid, let d = devices[sid] {
+            if let sid, ClassicObservation.isClassic(sid) {
+                if let s = classicSignals[sid] {
+                    let age = now.timeIntervalSince(s.lastSeen)
+                    let conn = classicConnected.contains(sid) ? "已连接" : "未连接"
+                    Log.debug(String(format: "心跳 %@ %.0f dBm（%@，%@秒前）",
+                                      displayName(sid), s.emaRSSI, conn, age < 1 ? "0" : String(Int(age))))
+                } else {
+                    let st = classicObservations[sid]?.state(at: ClassicObservation.now).rawValue ?? "未知"
+                    Log.debug("心跳 经典蓝牙 \(displayName(sid)) 状态=\(st)")
+                }
+            } else if let sid, let d = devices[sid] {
                 let age = now.timeIntervalSince(d.lastSeen)
                 Log.debug(String(format: "心跳 %@ %.0f dBm，%@秒前收到广播",
                                   String(sid.prefix(8)), d.emaRSSI, age < 1 ? "0" : String(Int(age))))
@@ -415,22 +607,39 @@ final class PresenceMonitor: NSObject {
     private func recomputePresence() {
         let trusted = Settings.shared.trustedDeviceIDs
         guard bluetoothState == .poweredOn else {
-            blePresence = .unknown
+            signalPresence = .unknown
             setPresence(.unknown)
             return
         }
-        let ble = trusted.filter { !ClassicObservation.isClassic($0) }
-        blePresence = computeBLEPresence(ble)
-        let classic = trusted.filter(ClassicObservation.isClassic).map {
-            classicObservations[$0]?.state(at: BroadcastTest.now) ?? .pending
+        let now = Date()
+        var signalTargets: [String] = []
+        var reachabilityStates: [ClassicObservation.State] = []
+        for id in trusted {
+            if !ClassicObservation.isClassic(id) {
+                signalTargets.append(id)
+                continue
+            }
+            if let sig = classicSignals[id] {
+                let age = now.timeIntervalSince(sig.lastSeen)
+                // 有新鲜 RSSI，或曾经有 RSSI 且目前已断连 → 按信号阈值与超时判定，绝不用“已连接”覆盖弱信号
+                if age < presenceWindow || !classicConnected.contains(id) {
+                    signalTargets.append(id)
+                    continue
+                }
+            }
+            reachabilityStates.append(classicObservations[id]?.state(at: ClassicObservation.now) ?? .pending)
         }
-        if classic.contains(.reachable) { setPresence(.present) }
-        else if classic.isEmpty || blePresence == .present || blePresence == .deadzone { setPresence(blePresence) }
-        else if classic.contains(.pending) || (!ble.isEmpty && blePresence == .unknown) { setPresence(.unknown) }
-        else { setPresence(.absent) }
+
+        signalPresence = computeSignalPresence(signalTargets)
+        let combined = ClassicCombinedPresence.combine(
+            hasSignalTargets: !signalTargets.isEmpty,
+            signalState: signalPresence.asCombined,
+            reachabilityStates: reachabilityStates
+        )
+        setPresence(PresenceState(combined))
     }
 
-    private func computeBLEPresence(_ trusted: [String]) -> PresenceState {
+    private func computeSignalPresence(_ trusted: [String]) -> PresenceState {
         guard !trusted.isEmpty else {
             trustedSince.removeAll()
             return .unknown
@@ -446,11 +655,17 @@ final class PresenceMonitor: NSObject {
         var mostRecentAge: TimeInterval = .infinity
 
         for id in trusted {
-            guard let d = devices[id] else { continue }
-            let age = now.timeIntervalSince(d.lastSeen)
+            let reading: (ema: Double, lastSeen: Date)?
+            if ClassicObservation.isClassic(id) {
+                reading = classicSignals[id].map { ($0.emaRSSI, $0.lastSeen) }
+            } else {
+                reading = devices[id].map { ($0.emaRSSI, $0.lastSeen) }
+            }
+            guard let reading else { continue }
+            let age = now.timeIntervalSince(reading.lastSeen)
             mostRecentAge = min(mostRecentAge, age)
             if age < presenceWindow {
-                bestEMA = max(bestEMA ?? -999, d.emaRSSI)
+                bestEMA = max(bestEMA ?? -999, reading.ema)
             }
         }
 
@@ -462,14 +677,14 @@ final class PresenceMonitor: NSObject {
             // 进而让「自动锁屏」「授权弹窗填写」随机触发。
             let h = Double(Settings.minHysteresis)
 
-            var next: PresenceState
+            let next: PresenceState
             if ema >= enter {
                 next = .present
             } else if ema <= exit {
                 next = .absent
-            } else if blePresence == .present && ema >= enter - h {
+            } else if signalPresence == .present && ema >= enter - h {
                 next = .present          // 仍在迟滞带内，保持「在场」
-            } else if blePresence == .absent && ema <= exit + h {
+            } else if signalPresence == .absent && ema <= exit + h {
                 next = .absent           // 仍在迟滞带内，保持「离开」
             } else {
                 next = .deadzone
@@ -483,7 +698,7 @@ final class PresenceMonitor: NSObject {
         let waitingForNewDevice = trusted.contains { id in
             guard let selectedAt = trustedSince[id],
                   now.timeIntervalSince(selectedAt) < unknownGracePeriod else { return false }
-            let lastSeen = devices[id]?.lastSeen ?? .distantPast
+            let lastSeen = lastSignalDate(id) ?? .distantPast
             return lastSeen < selectedAt
         }
         if waitingForNewDevice {
@@ -495,7 +710,7 @@ final class PresenceMonitor: NSObject {
         if mostRecentAge >= staleThreshold {
             return .absent
         }
-        return blePresence
+        return signalPresence
     }
 
     private func setPresence(_ p: PresenceState) {
@@ -516,6 +731,7 @@ final class PresenceMonitor: NSObject {
         peripherals.removeAll()
         onUpdate?()
         guard bluetoothState == .poweredOn else { return }
+        classicLookup.refreshPairedDevices(includeSystemProfiler: true)
         central.stopScan()
         central.scanForPeripherals(
             withServices: nil,
@@ -533,16 +749,16 @@ extension PresenceMonitor: CBCentralManagerDelegate {
         bluetoothState = central.state
         if central.state != .poweredOn {
             clearClassicEvidence()
-            blePresence = .unknown
+            signalPresence = .unknown
             setPresence(.unknown)
             stopIdentifyingNames()
             classicLookup.reset()
             if let id = resolving.first { endNameRead(id, cancelConnection: false) }
-            BroadcastTest.shared.finish("Mac 蓝牙扫描中断")
         }
         switch central.state {
         case .poweredOn:
             Log.info("蓝牙已就绪，开始扫描")
+            classicLookup.refreshPairedDevices(includeSystemProfiler: true)
             central.scanForPeripherals(
                 withServices: nil,
                 options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
@@ -569,14 +785,24 @@ extension PresenceMonitor: CBCentralManagerDelegate {
         rssi RSSI: NSNumber
     ) {
         let id = peripheral.identifier.uuidString
-        BroadcastTest.shared.receive(id: id)
         let rssi = RSSI.intValue
         // 127 是 CoreBluetooth 表示"不可用"的哨兵值
         guard rssi != 127, rssi < 0 else { return }
 
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let periphName = peripheral.name
+        let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
         let name = (advName?.isEmpty == false ? advName! : (periphName ?? "未知设备"))
+
+        // 未勾选、无可读名称、且信号很弱的匿名广播（多为邻居设备或路过信标）直接忽略
+        let known = devices[id] != nil
+            || Settings.shared.isTrusted(id)
+            || Settings.shared.alias(id) != nil
+            || Settings.shared.learnedName(id) != nil
+        let hasReadableName = Self.isHumanName(name) || (periphName.map(Self.isHumanName) ?? false)
+        if !known && !hasReadableName && rssi < unnamedMinRSSI {
+            return
+        }
 
         // 广播包和 scan response 是分开来的：有的包带服务号、有的不带。
         // 所以对同一台设备按并集累积，不要用后到的空包覆盖掉已知信息。
@@ -591,6 +817,7 @@ extension PresenceMonitor: CBCentralManagerDelegate {
             existing.emaRSSI = alpha * Double(rssi) + (1 - alpha) * existing.emaRSSI
             existing.lastSeen = now
             existing.serviceUUIDs.formUnion(uuids)
+            if let mfgData { existing.manufacturerData = mfgData }
             // 设备改名后广播名会变，只要新名字不是随机串就跟着更新
             if name != "未知设备", !Self.looksRandom(name) {
                 existing.name = name
@@ -612,7 +839,8 @@ extension PresenceMonitor: CBCentralManagerDelegate {
                 emaRSSI: Double(rssi),
                 lastSeen: now,
                 history: Array(repeating: nil, count: historyLength),
-                serviceUUIDs: uuids
+                serviceUUIDs: uuids,
+                manufacturerData: mfgData
             )
             learn(id, name)
             if let pn = periphName { learn(id, pn) }
@@ -622,14 +850,20 @@ extension PresenceMonitor: CBCentralManagerDelegate {
         if let flag = advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber {
             devices[id]?.connectable = flag.boolValue
         }
-        if let data = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
-           let address = BluetoothNameIdentity.swiftPairAddress(data) {
+        if let mfgData,
+           let address = BluetoothNameIdentity.swiftPairAddress(mfgData) {
             devices[id]?.classicAddresses.insert(address)
         }
 
-        // 新设备出现可能立刻改变在场判定
-        recomputePresence()
-        onUpdate?()
+        // 仅信任设备的广播会影响在场状态，避免周围几十台无关 BLE 广播每秒触发上百次主线程刷新
+        if Settings.shared.isTrusted(id) {
+            recomputePresence()
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            if nowMono - lastDiscoverNotify >= 0.35 {
+                lastDiscoverNotify = nowMono
+                onUpdate?()
+            }
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
