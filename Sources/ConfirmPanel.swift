@@ -58,21 +58,24 @@ final class ConfirmPanel {
     private var statusLabel: NSTextField?
     private var watch: Timer?
     private var submitted = false
-    private var targetWindow = 0
+    private var isTargetActive: (() -> Bool)?
     private var sessionID = 0
     private var allowButton: NSButton?
     private var cancelButton: NSButton?
 
     private init() {}
 
+    var isPresenting: Bool { panel != nil }
+
     /// 显示确认浮窗。用户点「允许」才执行 onAllow；
     /// 点「取消」或倒计时结束则放弃（默认 seconds=20 秒后自动取消）。
     func show(
         device: String,
         rssi: Int,
+        reason: String,
         seconds: Int = 20,
         anchor: CGRect? = nil,
-        windowNumber: Int = 0,
+        isTargetActive: @escaping () -> Bool,
         onAllow: @escaping () -> Void
     ) {
         sessionID += 1
@@ -80,7 +83,7 @@ final class ConfirmPanel {
         close()
         finished = false
         submitted = false
-        targetWindow = windowNumber
+        self.isTargetActive = isTargetActive
         self.onAllow = onAllow
         self.remaining = max(3, seconds)
 
@@ -121,22 +124,14 @@ final class ConfirmPanel {
         p.hasShadow = true
         p.animationBehavior = .utilityWindow
 
-        let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        bg.material = .hudWindow
-        bg.blendingMode = .behindWindow
-        bg.state = .active
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = 20
-        bg.layer?.cornerCurve = .continuous
-        bg.layer?.masksToBounds = true
-        bg.layer?.borderWidth = 1
-        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        container.autoresizingMask = [.width, .height]
 
         // ── 图标（SF Symbol，系统共享缓存）
         let iconSize: CGFloat = 44
         let iconBox = NSView(frame: NSRect(x: 24, y: h - 24 - iconSize, width: iconSize, height: iconSize))
         iconBox.wantsLayer = true
-        iconBox.layer?.cornerRadius = 11
+        iconBox.layer?.cornerRadius = OSCorners.current.inset
         iconBox.layer?.cornerCurve = .continuous
         iconBox.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
 
@@ -161,7 +156,7 @@ final class ConfirmPanel {
         title.lineBreakMode = .byTruncatingTail
         title.frame = NSRect(x: titleX, y: h - 24 - 22, width: titleW, height: 22)
 
-        let hint = NSTextField(labelWithString: "为这次系统授权自动填入登录密码")
+        let hint = NSTextField(labelWithString: reason)
         hint.font = .systemFont(ofSize: 11.5, weight: .regular)
         hint.textColor = .secondaryLabelColor
         hint.lineBreakMode = .byTruncatingTail
@@ -220,18 +215,41 @@ final class ConfirmPanel {
         cancel.frame = NSRect(x: w - 24 - allowW - 8 - cancelW, y: 15, width: cancelW, height: btnH)
         self.cancelButton = cancel
 
-        bg.addSubview(iconBox)
-        bg.addSubview(title)
-        bg.addSubview(hint)
-        bg.addSubview(dev)
-        bg.addSubview(bars)
-        bg.addSubview(dBm)
-        bg.addSubview(sep)
-        bg.addSubview(count)
-        bg.addSubview(status)
-        bg.addSubview(cancel)
-        bg.addSubview(allow)
-        p.contentView = bg
+        container.addSubview(iconBox)
+        container.addSubview(title)
+        container.addSubview(hint)
+        container.addSubview(dev)
+        container.addSubview(bars)
+        container.addSubview(dBm)
+        container.addSubview(sep)
+        container.addSubview(count)
+        container.addSubview(status)
+        container.addSubview(cancel)
+        container.addSubview(allow)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+            glass.style = .clear
+            glass.cornerRadius = OSCorners.current.confirmPanel
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            glass.contentView = container
+            p.contentView = glass
+        } else {
+            let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+            bg.material = .hudWindow
+            bg.blendingMode = .behindWindow
+            bg.state = .active
+            bg.wantsLayer = true
+            bg.layer?.cornerRadius = OSCorners.current.confirmPanel
+            bg.layer?.cornerCurve = .continuous
+            bg.layer?.masksToBounds = true
+            bg.layer?.borderWidth = 1
+            bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+            bg.addSubview(container)
+            p.contentView = bg
+        }
 
         NSApp.activate(ignoringOtherApps: true)
         p.alphaValue = 0
@@ -322,31 +340,15 @@ final class ConfirmPanel {
     }
 
     private func checkTarget() {
-        guard targetWindow > 0, !finished else { return }
-        let stillThere = Self.windowExists(targetWindow)
-        if !stillThere {
-            watch?.invalidate()
-            watch = nil
-            if submitted {
-                // 我们自己提交过，按正常验证流程走
-                return
-            }
-            countdown?.invalidate()
-            countdown = nil
-            countLabel?.stringValue = ""
-            statusLabel?.stringValue = "你已完成，未做操作"
-            Log.info("目标弹窗已消失（用户手动完成），浮窗自动关闭")
-            finish(after: 0.9)
-        }
-    }
-
-    private static func windowExists(_ number: Int) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-                as? [[String: Any]] else { return false }
-        for w in list {
-            if let n = w[kCGWindowNumber as String] as? Int, n == number { return true }
-        }
-        return false
+        guard !finished, !submitted, isTargetActive?() == false else { return }
+        finished = true
+        watch?.invalidate()
+        watch = nil
+        countdown?.invalidate()
+        countdown = nil
+        countLabel?.stringValue = ""
+        statusLabel?.stringValue = "认证提示已关闭"
+        finish(after: 0.9)
     }
 
     @objc private func cancelTapped() {
@@ -361,6 +363,8 @@ final class ConfirmPanel {
         countdown = nil
         watch?.invalidate()
         watch = nil
+        onAllow = nil
+        isTargetActive = nil
         allowButton = nil
         cancelButton = nil
         statusLabel = nil

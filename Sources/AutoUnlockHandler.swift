@@ -46,7 +46,7 @@ final class AutoUnlockHandler {
     /// 界面始终没就绪、重试用尽 —— 本会话内不再尝试。
     /// 和 passwordSuspect 分开：那不是密码错，不能让日志和通知说成密码错。
     private var gaveUpThisSession = false
-    private var busy = false
+    private(set) var busy = false
     /// 界面没就绪（屏保没退、密码框还没出来）导致的重试次数
     private var transientRetries = 0
     private let maxTransientRetries = 3
@@ -88,10 +88,13 @@ final class AutoUnlockHandler {
         // 中间这段拿到的是空值。这里如果清零，等于把已经等的秒数抹掉——
         // 「强信号 1 秒」会被反复重置，实际要等五六秒才触发。
         guard let rssi = PresenceMonitor.shared.liveRSSI(primary) else {
-            // 只容忍广播间隙。真的很久没有消息（人走了）就作废，免得带着
+            // 只容忍广播/探测间隙。真的很久没有消息（人走了）就作废，免得带着
             // 一小时前的计时回来，一露头就解锁。
-            if let d = PresenceMonitor.shared.device(primary),
-               Date().timeIntervalSince(d.lastSeen) > 8 {
+            if let lastSeen = PresenceMonitor.shared.lastSignalDate(primary) {
+                if Date().timeIntervalSince(lastSeen) > 8 {
+                    reset()
+                }
+            } else {
                 reset()
             }
             return
@@ -105,7 +108,7 @@ final class AutoUnlockHandler {
         /// presence 已经用 5dBm 迟滞带判过一轮，这里再要求"在场"是为了对齐两条判据：
         /// 迟滞带允许 ema 停在 [-65,-60) 仍算「离开」，而 F2 用的是取整后的 -60，
         /// 于是自动锁屏后可能立刻又被解开。要求 .present 后两条判据在同一时刻翻转。
-        guard PresenceMonitor.shared.presence == .present else {
+        guard PresenceMonitor.shared.signalPresence == .present else {
             reset()
             return
         }
@@ -207,7 +210,7 @@ final class AutoUnlockHandler {
         let screenSaver = screensaverRunning()
         if screenSaver { Log.info("检测到屏保正在运行，先退出屏保") }
         nudgeUserInput()
-        var fieldDeadline = Date().addingTimeInterval((screenSaver ? 8 : 6) + Double(transientRetries) * 4)
+        let fieldDeadline = Date().addingTimeInterval((screenSaver ? 8 : 6) + Double(transientRetries) * 4)
 
         findSecureField(pids: pids, deadline: fieldDeadline) { [weak self] found in
             guard let self = self else { return }

@@ -160,16 +160,24 @@ final class KeychainStore {
         let fm = FileManager.default
         guard fm.fileExists(atPath: legacyFileURL.path) else { return }
 
-        guard let raw = try? Data(contentsOf: legacyFileURL), !raw.isEmpty,
-              let password = String(data: raw, encoding: .utf8), !password.isEmpty else {
+        guard var raw = try? Data(contentsOf: legacyFileURL), !raw.isEmpty else {
             Log.warn("发现旧的密码文件但读不出内容，保留原文件")
             return
         }
+        defer { KeychainStore.zeroData(&raw) }
+
+        guard var password = String(data: raw, encoding: .utf8), !password.isEmpty else {
+            Log.warn("发现旧的密码文件但读不出内容，保留原文件")
+            return
+        }
+        defer { KeychainStore.zeroString(&password) }
 
         // 先读钥匙串：已有项就以钥匙串为准；读不到且不是「没有项」说明被拦住，
         // 这时不能再写一次（会重复弹框），保留旧文件下次再试。
-        if let existing = load() {
-            if existing == password {
+        if var existing = load() {
+            let same = existing == password
+            KeychainStore.zeroString(&existing)
+            if same {
                 Log.info("旧密码文件与钥匙串一致，删除明文文件")
             } else {
                 Log.warn("钥匙串与旧密码文件不一致，以钥匙串为准，删除旧文件")

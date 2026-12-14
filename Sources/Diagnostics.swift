@@ -2,7 +2,7 @@
 //
 // 报告内容：环境、配置摘要、设备表、最近日志。
 // 密码等敏感串在 Log 写入时就已打码（registerSecret/scrub），报告只拼装
-// 已打码的日志行；不读 secret.bin，不输出任何凭证。
+// 已打码的日志行；不读钥匙串密码，不输出任何凭证。
 import AppKit
 import UniformTypeIdentifiers
 
@@ -57,6 +57,31 @@ enum Diagnostics {
             let age = Int(Date().timeIntervalSince(d.lastSeen))
             out += "\(star)\(check) \(p.displayName(d.id))  [\(p.kind(d.id).badge)]  " +
                    "raw=\(d.rawRSSI) ema=\(Int(d.emaRSSI.rounded()))dBm  \(age)s前\n"
+        }
+
+        out += "\n=== 经典蓝牙（★主设备 ✓已勾选）===\n"
+        var classicIDs = p.classicLookup.devices.map { ClassicObservation.deviceID($0.id) }
+        for id in s.trustedDeviceIDs where ClassicObservation.isClassic(id) && !classicIDs.contains(id) {
+            classicIDs.append(id)
+        }
+        if classicIDs.isEmpty {
+            out += "（无已配对或已发现的经典蓝牙设备）\n"
+        }
+        for id in classicIDs {
+            let star = s.primaryDeviceID == id ? "★" : " "
+            let check = s.isTrusted(id) ? "✓" : " "
+            let item = p.classicLookup.device(forID: id)
+            let pairedText = item?.paired == true ? "已配对" : "未配对"
+            let connText = p.isClassicConnected(id) ? "已连接" : "未连接"
+            let obsText = p.classicObservations[id]?.state(at: ClassicObservation.now).rawValue ?? "未监测"
+            let sigText: String
+            if let sig = p.classicSignals[id] {
+                let age = Int(Date().timeIntervalSince(sig.lastSeen))
+                sigText = "raw=\(sig.rawRSSI) ema=\(Int(sig.emaRSSI.rounded()))dBm \(age)s前"
+            } else {
+                sigText = "无RSSI"
+            }
+            out += "\(star)\(check) \(p.displayName(id))  [\(p.kind(id).badge) · \(pairedText) · \(connText) · \(obsText)]  \(sigText)\n"
         }
 
         out += "\n=== 最近日志（敏感串已打码）===\n"

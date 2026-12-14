@@ -37,7 +37,7 @@ final class Updater {
     var onStateChange: ((State) -> Void)?
 
     private let repo = "ThursdayV50/NearbyPass"
-    private let expectedCertLeaf = "77b8e60aac8b0186b70acca3ecab606a1c166128"
+    private let expectedCertLeaf = "8b8a33df71ff8dad1aa631a4c53c98f62978fd23"
     private var checking = false
     private var timer: Timer?
 

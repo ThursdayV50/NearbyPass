@@ -9,7 +9,7 @@ final class AutoLockHandler {
 
     private var absentSince: Date?
     private var timer: Timer?
-    private var busy = false
+    private(set) var busy = false
 
     private init() {}
 
