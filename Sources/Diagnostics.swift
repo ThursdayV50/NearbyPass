@@ -44,6 +44,9 @@ enum Diagnostics {
         out += "行为: 自动填密=\(onoff(s.authFillEnabled)) 自动解锁=\(onoff(s.autoUnlockEnabled)) " +
                "自动锁屏=\(onoff(s.autoLockEnabled)) 冷却=\(Int(s.authCooldown))s " +
                "延迟=\(Int(s.autoLockDelay))s 暂停=\(onoff(s.paused))\n"
+        if AutoLockHandler.shared.isManualUnlockProtected {
+            out += "自动锁屏保护: 手动解锁保护中（等待信任设备重新在场）\n"
+        }
         out += "只看随身设备: \(onoff(s.wearableOnly))\n"
 
         out += "\n=== 设备（★主设备 ✓已勾选）===\n"

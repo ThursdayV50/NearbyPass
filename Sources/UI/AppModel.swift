@@ -115,6 +115,7 @@ final class AppModel: ObservableObject {
     // 权限 / 状态
     @Published var axTrusted = false
     @Published var hasPassword = false
+    @Published var manualUnlockProtected = false
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published var launchAtLogin = LoginItem.isEnabled || LoginItem.needsApproval
     @Published var loginItemNeedsApproval = LoginItem.needsApproval
@@ -268,6 +269,8 @@ final class AppModel: ObservableObject {
 
         let nextHasPassword = KeychainStore.shared.hasPassword()
         if hasPassword != nextHasPassword { hasPassword = nextHasPassword }
+        let nextManualProtected = AutoLockHandler.shared.isManualUnlockProtected
+        if manualUnlockProtected != nextManualProtected { manualUnlockProtected = nextManualProtected }
     }
 
     private static func dot(for p: PresenceState) -> Color {

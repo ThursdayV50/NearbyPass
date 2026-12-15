@@ -7,9 +7,14 @@ final class AutoLockHandler {
 
     static let shared = AutoLockHandler()
 
-    private var absentSince: Date?
+    private var policy = AutoLockPolicy(activeInputGrace: 5.0)
     private var timer: Timer?
     private(set) var busy = false
+
+    /// 当前是否处于「无设备手动解锁保护」中（手机没电/忘带时手动输密码解锁，暂挂自动锁屏）
+    var isManualUnlockProtected: Bool {
+        policy.manualUnlockProtected
+    }
 
     private init() {}
 
@@ -22,44 +27,50 @@ final class AutoLockHandler {
         Log.info("自动锁屏已启用（延迟 \(Int(Settings.shared.autoLockDelay)) 秒）")
     }
 
-    private func tick() {
-        let s = Settings.shared
-        guard s.autoLockEnabled, !s.paused else { clear(); return }
-        guard SessionMonitor.shared.state == .unlocked else { clear(); return }
-        guard !busy else { return }
+    func onSessionLocked() {
+        policy.onLock()
+    }
 
-        // presence == .unknown 表示蓝牙关了或没配设备 —— 这种情况绝不锁屏
-        guard PresenceMonitor.shared.presence == .absent else {
-            if absentSince != nil {
-                Log.info("人又回来了，取消锁屏倒计时")
-            }
-            clear()
-            return
-        }
-
-        if absentSince == nil {
-            absentSince = Date()
-            let delay = Int(s.autoLockDelay)
-            if delay <= 0 {
-                // 延迟为 0：越过锁屏环就锁，不再等下一个 tick
-                Log.info("检测到人已离开，延迟为 0，立即锁屏")
-                clear()
-                fire()
-                return
-            }
-            Log.info("检测到人已离开，\(delay) 秒后锁屏")
-            return
-        }
-
-        let elapsed = Date().timeIntervalSince(absentSince!)
-        if elapsed >= s.autoLockDelay {
-            clear()
-            fire()
+    func onSessionUnlocked(presence: PresenceState, wasAutoUnlock: Bool) {
+        if policy.onUnlock(presence: presence.asCombined, wasAutoUnlock: wasAutoUnlock) {
+            Log.info("无信任设备在场时手动解锁（当前状态：\(presence.rawValue)），暂挂自动锁屏，直至设备重新在场")
         }
     }
 
-    private func clear() {
-        absentSince = nil
+    func onPresenceChange(_ presence: PresenceState) {
+        if policy.onPresenceChange(presence.asCombined) {
+            Log.info("信任设备已回到附近，解除手动解锁锁屏保护")
+        }
+    }
+
+    private func tick() {
+        let s = Settings.shared
+        let action = policy.evaluate(
+            now: ProcessInfo.processInfo.systemUptime,
+            enabled: s.autoLockEnabled,
+            paused: s.paused,
+            unlocked: SessionMonitor.shared.state == .unlocked,
+            busy: busy,
+            presence: PresenceMonitor.shared.presence.asCombined,
+            delay: s.autoLockDelay,
+            idleSeconds: LockReasonTracker.idleSeconds()
+        )
+
+        switch action {
+        case .none:
+            break
+        case .startCountdown(let delay):
+            Log.info("检测到人已离开，\(Int(delay)) 秒后锁屏")
+        case .cancelCountdown:
+            Log.info("人又回来了，取消锁屏倒计时")
+        case .deferForActiveInput:
+            Log.info("检测到设备离开，但键鼠仍在操作中，暂缓自动锁屏")
+        case .lockNow:
+            if s.autoLockDelay <= 0 {
+                Log.info("检测到人已离开，延迟为 0，立即锁屏")
+            }
+            fire()
+        }
     }
 
     private func fire() {

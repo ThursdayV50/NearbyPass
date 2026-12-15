@@ -55,6 +55,65 @@ enum AX {
         (attr(el, kAXFocusedAttribute as String) as? Bool) ?? false
     }
 
+    static func isEnabled(_ el: AXUIElement) -> Bool {
+        (attr(el, kAXEnabledAttribute as String) as? Bool) ?? true
+    }
+
+    static func isMinimized(_ el: AXUIElement) -> Bool {
+        (attr(el, kAXMinimizedAttribute as String) as? Bool) ?? false
+    }
+
+    static func characterCount(_ el: AXUIElement) -> Int? {
+        attr(el, kAXNumberOfCharactersAttribute as String) as? Int
+    }
+
+    static func placeholder(_ el: AXUIElement) -> String? {
+        string(el, kAXPlaceholderValueAttribute as String)
+    }
+
+    static func windows(for pid: pid_t) -> [AXUIElement] {
+        let app = self.app(pid)
+        var list = (attr(app, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
+        for key in [kAXFocusedWindowAttribute as String, kAXMainWindowAttribute as String] {
+            guard let raw = attr(app, key), CFGetTypeID(raw) == AXUIElementGetTypeID() else { continue }
+            let win = raw as! AXUIElement
+            if !list.contains(where: { CFEqual($0, win) }) {
+                list.append(win)
+            }
+        }
+        return list
+    }
+
+    /// 收集窗口内的 Sheet 与 Popover（同时兼容 AppKit AXSheets 属性与 SwiftUI 嵌套弹窗）
+    static func sheetsAndPopovers(in window: AXUIElement, maxDepth: Int = 4) -> [AXUIElement] {
+        var found: [AXUIElement] = []
+        func appendUnique(_ el: AXUIElement) {
+            if !found.contains(where: { CFEqual($0, el) }) {
+                found.append(el)
+            }
+        }
+        if let sheets = attr(window, "AXSheets") as? [AXUIElement] {
+            sheets.forEach(appendUnique)
+        }
+        let skipRoles: Set<String> = ["AXTable", "AXOutline", "AXWebArea"]
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var head = 0
+        while head < queue.count && head < 240 {
+            let (cur, depth) = queue[head]
+            head += 1
+            let r = role(cur)
+            if depth > 0 && (r == kAXSheetRole as String || r == kAXPopoverRole as String) {
+                appendUnique(cur)
+                continue
+            }
+            guard depth < maxDepth, !skipRoles.contains(r) else { continue }
+            for child in children(cur) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return found
+    }
+
     static func frame(_ el: AXUIElement) -> CGRect? {
         var p = CGPoint.zero
         var s = CGSize.zero
@@ -73,13 +132,19 @@ enum AX {
         (attr(el, kAXChildrenAttribute as String) as? [AXUIElement]) ?? []
     }
 
-    /// 广度优先遍历整棵子树
-    static func all(_ root: AXUIElement, limit: Int = 2000) -> [AXUIElement] {
+    /// 广度优先遍历整棵子树（可跳过列表/网页等巨型容器，避免在 SwiftUI 大窗口里提前撞到遍历上限）
+    static func all(_ root: AXUIElement, limit: Int = 2000, skipChildrenOfRoles: Set<String> = []) -> [AXUIElement] {
         var out: [AXUIElement] = []
+        out.reserveCapacity(min(limit, 256))
         var queue: [AXUIElement] = [root]
-        while !queue.isEmpty && out.count < limit {
-            let cur = queue.removeFirst()
+        var head = 0
+        while head < queue.count && out.count < limit {
+            let cur = queue[head]
+            head += 1
             out.append(cur)
+            if !skipChildrenOfRoles.isEmpty && skipChildrenOfRoles.contains(role(cur)) {
+                continue
+            }
             queue.append(contentsOf: children(cur))
         }
         return out

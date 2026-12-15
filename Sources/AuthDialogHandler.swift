@@ -1,3 +1,13 @@
+// AuthDialogHandler.swift — F1：系统授权弹窗与「密码」App 解锁自动填密
+//
+// 适配范围：
+//   · SecurityAgent / SecurityAgentHelper（管理员授权、软件安装、钥匙串访问确认）
+//   · coreautha / LocalAuthenticationRemoteService / coreauthd / userauthd（触控 ID / Apple Watch / 系统密码认证、sudo PAM 等）
+//   · AuthorizationPromptService（macOS 26/27 系统权限授权提示）
+//   · Apple「密码」App（含独立无按钮锁定页）与菜单栏「密码」（PasswordsMenuBarExtra）
+//   · 「系统设置」内嵌认证页与授权 Sheet
+//   · 「钥匙串访问」与「安装器」授权 Sheet
+//   · CoreServicesUIAgent / UserNotificationCenter（仅限明确要求 Mac 登录/管理员密码的弹窗）
 import AppKit
 import ApplicationServices
 import CoreGraphics
@@ -6,36 +16,13 @@ import Security
 final class AuthDialogHandler {
     static let shared = AuthDialogHandler()
 
-    private enum Host: Equatable {
-        case authorizationAgent, localAuthentication, systemSettings, passwords
-
-        init?(executablePath path: String) {
-            switch path {
-            case "/System/Applications/Passwords.app/Contents/MacOS/Passwords":
-                self = .passwords
-            case "/System/Applications/System Settings.app/Contents/MacOS/System Settings":
-                self = .systemSettings
-            default:
-                guard path.hasPrefix("/System/Library/") else { return nil }
-                if path.hasSuffix("/SecurityAgent.bundle/Contents/MacOS/SecurityAgent")
-                    || path.hasSuffix("/SecurityAgent.app/Contents/MacOS/SecurityAgent") {
-                    self = .authorizationAgent
-                } else if path.hasSuffix("/coreautha.bundle/Contents/MacOS/coreautha")
-                    || path.hasSuffix("/LocalAuthenticationRemoteService.xpc/Contents/MacOS/LocalAuthenticationRemoteService")
-                    || path.hasSuffix("/LocalAuthentication.framework/Support/coreauthd") {
-                    self = .localAuthentication
-                } else {
-                    return nil
-                }
-            }
-        }
-    }
-
     private struct Target {
-        let host: Host
+        let host: AuthHost
         let pid: pid_t
         let window: AXUIElement
         let scope: AXUIElement
+        let isWindowRoot: Bool
+        let isSheetOrPopover: Bool
         let bounds: CGRect
 
         func matches(_ other: Target) -> Bool {
@@ -58,23 +45,7 @@ final class AuthDialogHandler {
         }
     }
 
-    private static let passwordActions: Set<String> = [
-        "use password", "use password instead", "enter password", "unlock with password",
-        "使用密码", "输入密码", "使用密码解锁", "使用密碼", "輸入密碼", "使用密碼解鎖"
-    ]
-    private static let unlockActions: Set<String> = [
-        "unlock", "unlock passwords", "解锁", "解锁密码", "解鎖", "解鎖密碼"
-    ]
-    private static let passwordsLockedHeadings = [
-        "passwordsislocked", "passwordsarelocked", "密码已锁定", "密碼已鎖定", "密碼已鎖住"
-    ]
-    private static let headingSeparators = CharacterSet.whitespacesAndNewlines.union(
-        CharacterSet(charactersIn: "\"“”‘’「」『』")
-    )
-    private static let submitActions = unlockActions.union([
-        "ok", "modify settings", "continue", "allow", "authenticate",
-        "好", "修改设置", "确定", "繼續", "继续", "允许", "允許", "認證", "认证"
-    ])
+    private static let skipContainerRoles: Set<String> = ["AXTable", "AXOutline", "AXWebArea"]
 
     private var timer: Timer?
     private var handled: [(target: Target, prompt: Prompt)] = []
@@ -103,7 +74,7 @@ final class AuthDialogHandler {
         guard canFill, !busy, !ConfirmPanel.shared.isPresenting,
               cooldownUntil.map({ Date() >= $0 }) ?? true else { return }
 
-        let targets = authTargets()
+        let targets = Self.authTargets()
         handled.removeAll { previous in
             !targets.contains { previous.target.matches($0.target) && previous.prompt.matches($0.prompt) }
         }
@@ -116,17 +87,72 @@ final class AuthDialogHandler {
         let primary = Settings.shared.primaryDeviceID
         let name = primary.map(presence.displayName) ?? "信任设备在附近"
         let rssi = primary.flatMap(presence.liveRSSI) ?? presence.bestTrustedRSSI() ?? 0
-        let reason = target.host == .passwords
-            ? "为「密码」App 的解锁提示填入登录密码"
-            : "为这次系统授权自动填入登录密码"
-        Log.info("检测到系统认证提示，等待用户确认")
+        let anchorInfo = Self.anchorBounds(for: target, prompt: prompt)
+        Log.info("检测到认证提示（\(target.host)），等待用户确认")
         ConfirmPanel.shared.show(
-            device: name, rssi: rssi, reason: reason, anchor: target.bounds,
+            device: name,
+            rssi: rssi,
+            reason: target.host.confirmReason,
+            anchor: anchorInfo.bounds,
+            tightAnchor: anchorInfo.tight,
             isTargetActive: { Self.currentPrompt(for: target)?.matches(prompt) == true }
         ) { [weak self] in
             self?.fill(target, approved: prompt)
         }
     }
+
+    /// 计算确认浮窗的锚点区域：
+    ///   · 紧凑的系统弹窗直接贴紧弹窗本体；
+    ///   · 全屏或大尺寸窗口（如「密码」App / 系统设置）计算「锁图标 + 标题 + 副标题 + 输入框/按钮」整个锁定内容块的联合外框：
+    ///     向下贴靠时紧贴密码框下方 12pt；贴近底部 Dock 被迫向上翻时，会整体避开上方的锁图标和提示文字，绝不压在文字上。
+    private static func anchorBounds(for target: Target, prompt: Prompt) -> (bounds: CGRect, tight: Bool) {
+        let isLargeRoot = target.isWindowRoot
+            && !target.isSheetOrPopover
+            && (target.bounds.width > 560 || target.bounds.height > 540)
+        guard isLargeRoot else {
+            return (target.bounds, false)
+        }
+
+        let control: AXUIElement
+        switch prompt {
+        case .password(let field, _): control = field
+        case .usePassword(let button): control = button
+        }
+        guard let controlFrame = AX.frame(control), controlFrame.width > 10, controlFrame.height > 10 else {
+            return (target.bounds, false)
+        }
+
+        var cluster = controlFrame
+        let elements = AX.all(target.scope, limit: 240, skipChildrenOfRoles: skipContainerRoles)
+        for el in elements {
+            let role = AX.role(el)
+            guard role == kAXStaticTextRole as String
+                || role == "AXHeading"
+                || role == kAXImageRole as String
+                || role == kAXButtonRole as String else { continue }
+            guard let f = AX.frame(el), f.width > 4, f.height > 4,
+                  f.width < target.bounds.width * 0.75, f.height < 220 else { continue }
+            let nearX = abs(f.midX - controlFrame.midX) <= max(220, controlFrame.width)
+            let nearAboveOrAround = f.minY >= controlFrame.minY - 220 && f.maxY <= controlFrame.maxY + 20
+            if nearX && nearAboveOrAround {
+                cluster = cluster.union(f)
+            }
+        }
+
+        // 兜底：若系统版本未将锁图标暴露为 AXImage，至少在输入框上方保留 150pt 保护高度，避免向上翻时盖住图标和标题
+        let minProtectedTop = max(target.bounds.minY + 32, controlFrame.minY - 150)
+        if minProtectedTop < cluster.minY {
+            cluster = CGRect(
+                x: cluster.minX,
+                y: minProtectedTop,
+                width: cluster.width,
+                height: cluster.maxY - minProtectedTop
+            )
+        }
+        return (cluster, true)
+    }
+
+    // MARK: - 窗口发现与分类
 
     private struct VisibleWindow {
         let pid: pid_t
@@ -142,45 +168,102 @@ final class AuthDialogHandler {
                   pid != getpid(),
                   let raw = window[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary),
-                  bounds.width >= 180, bounds.height >= 100 else { return nil }
+                  bounds.width >= 120, bounds.height >= 36 else { return nil }
             return VisibleWindow(pid: pid, bounds: bounds)
         }
     }
 
+    /// 放宽 macOS 26/27 Liquid Glass 阴影与菜单栏弹窗箭头带来的边框差异，同时仍保证窗口确实在当前屏幕可见
     private static func matches(_ axBounds: CGRect, _ cgBounds: CGRect) -> Bool {
-        // 窗口边框在两个 API 中的坐标可能相差几个点。
-        abs(axBounds.minX - cgBounds.minX) <= 8 && abs(axBounds.minY - cgBounds.minY) <= 8
-            && abs(axBounds.width - cgBounds.width) <= 12 && abs(axBounds.height - cgBounds.height) <= 12
+        if abs(axBounds.minX - cgBounds.minX) <= 48
+            && abs(axBounds.minY - cgBounds.minY) <= 48
+            && abs(axBounds.width - cgBounds.width) <= 64
+            && abs(axBounds.height - cgBounds.height) <= 64 {
+            return true
+        }
+        let inter = axBounds.intersection(cgBounds)
+        guard !inter.isNull else { return false }
+        let minArea = min(axBounds.width * axBounds.height, cgBounds.width * cgBounds.height)
+        return minArea > 0 && (inter.width * inter.height) / minArea >= 0.5
     }
 
-    private static func host(_ pid: pid_t) -> Host? {
-        if let path = NSRunningApplication(processIdentifier: pid)?.executableURL?.path,
-           let host = Host(executablePath: path) {
-            return host
+    private static func executablePath(for pid: pid_t) -> String? {
+        if let path = NSRunningApplication(processIdentifier: pid)?.executableURL?.path, !path.isEmpty {
+            return path
         }
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
-        return Host(executablePath: String(cString: path))
+        return String(cString: path)
     }
 
-    private func authTargets() -> [(target: Target, prompt: Prompt)] {
-        let visible = Self.visibleWindows()
+    private static func host(_ pid: pid_t) -> AuthHost? {
+        guard let path = executablePath(for: pid) else { return nil }
+        return AuthHost(executablePath: path)
+    }
+
+    private static func authTargets() -> [(target: Target, prompt: Prompt)] {
+        let visible = visibleWindows()
         let byPID = Dictionary(grouping: visible, by: \.pid)
         var seen: Set<pid_t> = []
         var targets: [(Target, Prompt)] = []
         for entry in visible where seen.insert(entry.pid).inserted {
             let pid = entry.pid
-            guard let host = Self.host(pid) else { continue }
-            let app = AX.app(pid)
-            let windows = AX.attr(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
-            for window in windows {
-                guard let bounds = AX.frame(window),
-                      byPID[pid]?.contains(where: { Self.matches(bounds, $0.bounds) }) == true
-                else { continue }
-                for scope in Self.scopes(in: window) {
-                    let target = Target(host: host, pid: pid, window: window, scope: scope,
-                                        bounds: AX.frame(scope) ?? bounds)
-                    if let prompt = Self.prompt(in: target) { targets.append((target, prompt)) }
+            guard let host = host(pid) else { continue }
+            let pidWindows = byPID[pid] ?? []
+            targets.append(contentsOf: promptsForPID(pid, host: host, visibleWindows: pidWindows))
+        }
+        return targets
+    }
+
+    private static func promptsForPID(
+        _ pid: pid_t,
+        host: AuthHost,
+        visibleWindows: [VisibleWindow]
+    ) -> [(target: Target, prompt: Prompt)] {
+        let qualified = visibleWindows.filter { w in
+            host.allowsCompactSurface
+                ? (w.bounds.width >= 120 && w.bounds.height >= 36)
+                : (w.bounds.width >= 180 && w.bounds.height >= 100)
+        }
+        guard !qualified.isEmpty else { return [] }
+
+        var targets: [(Target, Prompt)] = []
+        for window in AX.windows(for: pid) {
+            guard !AX.isMinimized(window),
+                  let bounds = AX.frame(window),
+                  qualified.contains(where: { matches(bounds, $0.bounds) }) else { continue }
+
+            // 优先扫描附着在窗口上的 Sheet / Popover；如果都没有命中的认证提示，再检查窗口本身
+            let overlays = AX.sheetsAndPopovers(in: window)
+            var foundOverlayPrompt = false
+            for overlay in overlays {
+                let target = Target(
+                    host: host,
+                    pid: pid,
+                    window: window,
+                    scope: overlay,
+                    isWindowRoot: false,
+                    isSheetOrPopover: true,
+                    bounds: AX.frame(overlay) ?? bounds
+                )
+                if let prompt = prompt(in: target) {
+                    targets.append((target, prompt))
+                    foundOverlayPrompt = true
+                }
+            }
+            if !foundOverlayPrompt {
+                let target = Target(
+                    host: host,
+                    pid: pid,
+                    window: window,
+                    scope: window,
+                    isWindowRoot: true,
+                    isSheetOrPopover: AX.role(window) == kAXSheetRole as String
+                        || AX.role(window) == kAXPopoverRole as String,
+                    bounds: bounds
+                )
+                if let prompt = prompt(in: target) {
+                    targets.append((target, prompt))
                 }
             }
         }
@@ -188,13 +271,8 @@ final class AuthDialogHandler {
     }
 
     private static func visible(_ target: Target) -> Bool {
-        guard let frame = AX.frame(target.window) else { return false }
+        guard !AX.isMinimized(target.window), let frame = AX.frame(target.window) else { return false }
         return visibleWindows().contains { $0.pid == target.pid && matches(frame, $0.bounds) }
-    }
-
-    private static func scopes(in window: AXUIElement) -> [AXUIElement] {
-        let sheets = AX.children(window).filter { AX.role($0) == kAXSheetRole as String }
-        return sheets.isEmpty ? [window] : sheets
     }
 
     private static func currentPrompt(for target: Target) -> Prompt? {
@@ -204,55 +282,74 @@ final class AuthDialogHandler {
 
     private static func prompt(in target: Target) -> Prompt? {
         let root = target.scope
-        guard !AX.role(root).isEmpty,
-              scopes(in: target.window).contains(where: { CFEqual(root, $0) }) else { return nil }
+        guard !AX.role(root).isEmpty else { return nil }
 
-        let elements = AX.all(root, limit: 240)
-        let fields = elements.filter { AX.subrole($0) == kAXSecureTextFieldSubrole as String }
-        let buttons = elements.filter { AX.role($0) == kAXButtonRole as String }
-        let submit = buttons.first { matchesLabel($0, in: submitActions) }
-        let fallback = buttons.first { matchesLabel($0, in: passwordActions) }
-
-        if target.host == .passwords {
-            // 密码 App 的编辑页面也有安全输入框。只有解锁入口可使用 Mac 登录密码。
-            let unlock = buttons.first { matchesLabel($0, in: unlockActions) }
-            if fields.isEmpty { return fallback.map(Prompt.usePassword) }
-            guard fields.count == 1, let field = fields.first,
-                  unlock != nil || elements.contains(where: isPasswordsLockedHeading),
-                  !elements.contains(where: {
-                      AX.role($0) == kAXTextFieldRole as String && !CFEqual($0, field)
-                  }) else { return nil }
-            return .password(field: field, submit: unlock)
+        let limit = (target.host.isPasswordsApp || target.host == .systemSettings) ? 600 : 300
+        let elements = AX.all(root, limit: limit, skipChildrenOfRoles: skipContainerRoles)
+        let snapshots = elements.enumerated().map { idx, el in
+            snapshot(index: idx, element: el)
         }
 
-        if target.host == .systemSettings && CFEqual(root, target.window) {
-            let isDialog = AX.subrole(root) == kAXDialogSubrole as String
-                || (AX.attr(root, kAXModalAttribute) as? Bool) == true
-            guard isDialog || (target.bounds.width <= 520 && target.bounds.height <= 650)
-            else { return nil }
+        let subrole = AX.subrole(root)
+        let isDialogOrModal = subrole == kAXDialogSubrole as String
+            || subrole == kAXSystemDialogSubrole as String
+            || (AX.attr(root, kAXModalAttribute as String) as? Bool) == true
+        let context = AuthScopeContext(
+            host: target.host,
+            isWindowRoot: target.isWindowRoot,
+            isSheetOrPopover: target.isSheetOrPopover,
+            isDialogOrModal: isDialogOrModal,
+            bounds: target.bounds
+        )
+        guard let decision = AuthPromptClassifier.classify(context: context, elements: snapshots) else {
+            return nil
         }
 
-        if fields.isEmpty { return fallback.map(Prompt.usePassword) }
-        guard fields.count == 1, let field = fields.first else { return nil }
-        return .password(field: field, submit: submit)
-    }
-
-    private static func matchesLabel(_ element: AXUIElement, in labels: Set<String>) -> Bool {
-        let punctuation = CharacterSet(charactersIn: ".…⋯ \n\t")
-        return [kAXTitleAttribute, kAXDescriptionAttribute].contains { attribute in
-            guard let text = AX.string(element, attribute) else { return false }
-            return labels.contains(text.lowercased().trimmingCharacters(in: punctuation))
+        switch decision {
+        case .password(let fieldIndex, let submitIndex):
+            guard elements.indices.contains(fieldIndex) else { return nil }
+            let submit = submitIndex.flatMap { elements.indices.contains($0) ? elements[$0] : nil }
+            return .password(field: elements[fieldIndex], submit: submit)
+        case .usePassword(let buttonIndex):
+            guard elements.indices.contains(buttonIndex) else { return nil }
+            return .usePassword(button: elements[buttonIndex])
         }
     }
 
-    private static func isPasswordsLockedHeading(_ element: AXUIElement) -> Bool {
-        guard AX.role(element) == kAXStaticTextRole as String else { return false }
-        return [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains { attribute in
-            guard let text = AX.string(element, attribute) else { return false }
-            let heading = text.lowercased().components(separatedBy: headingSeparators).joined()
-            return passwordsLockedHeadings.contains(where: heading.hasPrefix)
+    private static func snapshot(index: Int, element el: AXUIElement) -> AuthElementSnapshot {
+        let role = AX.role(el)
+        let subrole = AX.subrole(el)
+        let enabled = AX.isEnabled(el)
+
+        var texts: [String] = []
+        var buttonLabels: [String] = []
+
+        if role == kAXStaticTextRole as String || role == "AXHeading" {
+            for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+                if let s = AX.string(el, attr), !s.isEmpty { texts.append(s) }
+            }
+        } else if subrole == kAXSecureTextFieldSubrole as String {
+            // 绝不读取安全输入框的 kAXValueAttribute（避免触碰用户输入），只读占位符与辅助描述
+            if let ph = AX.placeholder(el), !ph.isEmpty { texts.append(ph) }
+            if let desc = AX.string(el, kAXDescriptionAttribute), !desc.isEmpty { texts.append(desc) }
+            if let title = AX.string(el, kAXTitleAttribute), !title.isEmpty { texts.append(title) }
+        } else if role == kAXButtonRole as String {
+            for attr in [kAXTitleAttribute, kAXDescriptionAttribute] {
+                if let s = AX.string(el, attr), !s.isEmpty { buttonLabels.append(s) }
+            }
         }
+
+        return AuthElementSnapshot(
+            index: index,
+            role: role,
+            subrole: subrole,
+            enabled: enabled,
+            texts: texts,
+            buttonLabels: buttonLabels
+        )
     }
+
+    // MARK: - 填写与提交
 
     private func fill(_ target: Target, approved: Prompt) {
         busy = true
@@ -268,20 +365,34 @@ final class AuthDialogHandler {
                 fail("请在系统提示中点击「使用密码」")
                 return
             }
-            waitForPassword(in: target, deadline: Date().addingTimeInterval(3))
+            waitForPassword(in: target, deadline: Date().addingTimeInterval(3.5))
         }
     }
 
+    /// 点击「使用密码…」后等待密码框出现；兼容 coreautha / SecurityAgent 切换成新窗口或新 Sheet 的情况
     private func waitForPassword(in target: Target, deadline: Date) {
         guard canFill else {
             finish("状态已变化，未填写")
             return
         }
-        if let prompt = Self.currentPrompt(for: target), case .password(let field, let submit) = prompt {
+        if let prompt = Self.currentPrompt(for: target),
+           case .password(let field, let submit) = prompt {
             handled.append((target, prompt))
             prepareToWrite(field: field, submit: submit, target: target)
             return
         }
+        // 系统在切换「触控 ID → 密码」时可能替换整张 Sheet 或弹出新窗口，重新扫描同进程或关联认证宿主
+        let fresh = Self.authTargets()
+        if let match = fresh.first(where: { candidate, prompt in
+            guard case .password = prompt else { return false }
+            if candidate.pid == target.pid { return true }
+            return candidate.host == .localAuthentication || candidate.host == .authorizationAgent
+        }), case .password(let field, let submit) = match.prompt {
+            handled.append(match)
+            prepareToWrite(field: field, submit: submit, target: match.target)
+            return
+        }
+
         guard Date() < deadline else {
             fail("未能确认切换后的密码框")
             return
@@ -292,40 +403,77 @@ final class AuthDialogHandler {
     }
 
     private func prepareToWrite(field: AXUIElement, submit: AXUIElement?, target: Target) {
-        guard target.host == .passwords, submit == nil else {
-            writePassword(to: field, submit: submit, target: target)
+        let needsFocusUpfront = submit == nil || target.host.isPasswordsApp || target.host == .localAuthentication
+        guard needsFocusUpfront else {
+            writePassword(to: field, submit: submit, target: target, allowFocusRetry: true)
             return
         }
+        activateAndWaitForFocus(on: field, submit: submit, target: target, clickedFallback: false,
+                                deadline: Date().addingTimeInterval(1.2))
+    }
 
-        // 独立锁定页用回车提交。确认浮窗刚获得焦点，先把焦点还给该安全输入框。
-        if let app = NSRunningApplication(processIdentifier: target.pid) {
+    private func activateTargetApp(for field: AXUIElement, target: Target) {
+        let fieldPID = AX.pidOf(field)
+        let app = NSRunningApplication(processIdentifier: target.pid)
+            ?? NSRunningApplication(processIdentifier: fieldPID)
+        if let app {
             NSApp.yieldActivation(to: app)
             app.activate(from: .current, options: [])
         }
-        waitForFocus(on: field, in: target, deadline: Date().addingTimeInterval(1))
+        AX.focus(field)
     }
 
-    private func waitForFocus(on field: AXUIElement, in target: Target, deadline: Date) {
+    private func activateAndWaitForFocus(
+        on field: AXUIElement,
+        submit: AXUIElement?,
+        target: Target,
+        clickedFallback: Bool,
+        deadline: Date
+    ) {
         guard canFill, let prompt = Self.currentPrompt(for: target),
-              prompt.matches(.password(field: field, submit: nil)) else {
+              case .password(let currentField, let currentSubmit) = prompt,
+              CFEqual(currentField, field) else {
             finish("认证窗口已变化，未填写")
             return
         }
         if Self.isFocused(field) {
-            writePassword(to: field, submit: nil, target: target)
+            writePassword(to: field, submit: currentSubmit ?? submit, target: target, allowFocusRetry: false)
             return
         }
         guard Date() < deadline else {
-            fail("无法聚焦「密码」App 的解锁框，请手动输入")
+            // 即使焦点没确认，也先尝试一次 AX.setValue（当存在提交按钮时可不依赖键盘焦点）
+            if let s = currentSubmit ?? submit {
+                writePassword(to: field, submit: s, target: target, allowFocusRetry: false)
+            } else {
+                fail("无法聚焦密码输入框，请手动输入")
+            }
             return
         }
-        AX.focus(field)
+
+        activateTargetApp(for: field, target: target)
+        var didClick = clickedFallback
+        if !didClick && deadline.timeIntervalSinceNow < 0.75 {
+            // 嵌入的 LAAuthenticationView / SwiftUI 锁定页有时需要点击输入框中心才能真正获得焦点
+            _ = Injector.shared.click(element: field)
+            didClick = true
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            self?.waitForFocus(on: field, in: target, deadline: deadline)
+            self?.activateAndWaitForFocus(
+                on: field,
+                submit: currentSubmit ?? submit,
+                target: target,
+                clickedFallback: didClick,
+                deadline: deadline
+            )
         }
     }
 
-    private func writePassword(to field: AXUIElement, submit: AXUIElement?, target: Target) {
+    private func writePassword(
+        to field: AXUIElement,
+        submit: AXUIElement?,
+        target: Target,
+        allowFocusRetry: Bool
+    ) {
         let userTyped = AX.fieldHasText(field)
         if !userTyped {
             guard var password = KeychainStore.shared.load(), !password.isEmpty else {
@@ -340,8 +488,24 @@ final class AuthDialogHandler {
             }
             defer { KeychainStore.zeroString(&password) }
 
-            if AX.setValue(field, password) != .success {
-                AX.focus(field)
+            let setErr = AX.setValue(field, password)
+            // 部分 SwiftUI / RemoteView 安全框对 AX.setValue 返回 .success 但实际字数为 0
+            let populated = (setErr == .success) && (AX.characterCount(field) != 0)
+            if !populated {
+                if !Self.isFocused(field) {
+                    if allowFocusRetry {
+                        activateAndWaitForFocus(
+                            on: field,
+                            submit: submit,
+                            target: target,
+                            clickedFallback: false,
+                            deadline: Date().addingTimeInterval(1.2)
+                        )
+                        return
+                    }
+                    fail("无法聚焦这个认证窗口，请手动输入")
+                    return
+                }
                 guard Injector.shared.typeText(password, perCharDelayMS: 12, whileFocused: {
                     Self.isFocused(field)
                 }) else {
@@ -353,8 +517,16 @@ final class AuthDialogHandler {
 
         let pressed = submit.map { AX.press($0) == .success } ?? false
         if !pressed {
-            guard !userTyped, Self.isFocused(field) else {
-                finish(userTyped ? "请在系统窗口中提交" : "已填写，请在系统窗口中提交")
+            guard !userTyped else {
+                finish("请在系统窗口中提交")
+                return
+            }
+            if !Self.isFocused(field) {
+                activateTargetApp(for: field, target: target)
+                usleep(120_000)
+            }
+            guard Self.isFocused(field) else {
+                finish("已填写，请在系统窗口中提交")
                 return
             }
             Injector.shared.pressReturn()
@@ -364,8 +536,11 @@ final class AuthDialogHandler {
     }
 
     private static func isFocused(_ field: AXUIElement) -> Bool {
-        guard let focused = AX.focusedElement() else { return false }
-        return CFEqual(field, focused)
+        if let focused = AX.focusedElement() {
+            if CFEqual(field, focused) { return true }
+            if AX.isFocused(field) && AX.pidOf(focused) == AX.pidOf(field) { return true }
+        }
+        return false
     }
 
     private func verifySubmission(in target: Target, field: AXUIElement, deadline: Date) {
@@ -392,5 +567,39 @@ final class AuthDialogHandler {
         cooldownUntil = Date().addingTimeInterval(Settings.shared.authCooldown)
         Log.warn("授权弹窗填写终止：\(reason)")
         finish(reason)
+    }
+
+    // MARK: - 只读结构诊断（不输出任何输入框值）
+
+    static func debugDumpVisibleAuthHosts() -> String {
+        let visible = visibleWindows()
+        let byPID = Dictionary(grouping: visible, by: \.pid)
+        var seen: Set<pid_t> = []
+        var lines: [String] = ["=== 可见认证宿主窗口（AX=\(AX.isTrusted)）==="]
+        for entry in visible where seen.insert(entry.pid).inserted {
+            let pid = entry.pid
+            guard let path = executablePath(for: pid) else { continue }
+            let host = AuthHost(executablePath: path)
+            guard host != nil || path.localizedCaseInsensitiveContains("auth")
+                || path.localizedCaseInsensitiveContains("pass")
+                || path.localizedCaseInsensitiveContains("security")
+                || path.localizedCaseInsensitiveContains("keychain") else { continue }
+            lines.append("PID \(pid) host=\(host.map { "\($0)" } ?? "未收录") path=\(path)")
+            for win in AX.windows(for: pid) {
+                let frame = AX.frame(win) ?? .zero
+                let overlays = AX.sheetsAndPopovers(in: win)
+                let els = AX.all(win, limit: 300, skipChildrenOfRoles: skipContainerRoles)
+                let sec = els.filter { AX.subrole($0) == kAXSecureTextFieldSubrole as String }.count
+                let txt = els.filter { AX.role($0) == kAXTextFieldRole as String }.count
+                let btns = els.filter { AX.role($0) == kAXButtonRole as String }
+                    .map { AX.label($0) }.filter { !$0.isEmpty }.prefix(8)
+                lines.append("  win role=\(AX.role(win)) sub=\(AX.subrole(win)) frame=\(Int(frame.width))x\(Int(frame.height)) overlays=\(overlays.count) secure=\(sec) text=\(txt) btns=\(btns)")
+            }
+            if let host {
+                let matched = promptsForPID(pid, host: host, visibleWindows: byPID[pid] ?? [])
+                lines.append("  -> 命中数: \(matched.count)")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 }

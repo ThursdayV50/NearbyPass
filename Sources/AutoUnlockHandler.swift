@@ -47,6 +47,8 @@ final class AutoUnlockHandler {
     /// 和 passwordSuspect 分开：那不是密码错，不能让日志和通知说成密码错。
     private var gaveUpThisSession = false
     private(set) var busy = false
+    /// 最近一次自动解锁提交/成功的单调时间戳，用于让 AutoLockHandler 区分「自动解锁」与「手动输密码解锁」
+    private var recentAutoUnlockAt: TimeInterval?
     /// 界面没就绪（屏保没退、密码框还没出来）导致的重试次数
     private var transientRetries = 0
     private let maxTransientRetries = 3
@@ -74,6 +76,18 @@ final class AutoUnlockHandler {
         strongSince = nil
         fastSince = nil
         unlockStartedAt = nil
+        recentAutoUnlockAt = nil
+    }
+
+    /// 判断刚刚发生的解锁是否由 NearbyPass 自动解锁触发，并消费该标记
+    func consumeRecentAutoUnlock(window: TimeInterval = 15) -> Bool {
+        if busy {
+            recentAutoUnlockAt = nil
+            return true
+        }
+        guard let at = recentAutoUnlockAt else { return false }
+        recentAutoUnlockAt = nil
+        return ProcessInfo.processInfo.systemUptime - at <= window
     }
 
     private func tick() {
@@ -276,6 +290,7 @@ final class AutoUnlockHandler {
                 injector.pressReturn()
                 Log.info("未找到提交按钮，已发送 Return")
             }
+            self.recentAutoUnlockAt = ProcessInfo.processInfo.systemUptime
             Log.info("已提交密码，等待验证")
 
             DispatchQueue.main.asyncAfter(deadline: .now() + self.verifyDelay) {
@@ -323,6 +338,7 @@ final class AutoUnlockHandler {
             // 真正密码错的情况由系统自己弹提示，用户手动处理。
             gaveUpThisSession = true
             busy = false
+            recentAutoUnlockAt = nil
             var p = password
             KeychainStore.zeroString(&p)
             let secs = Int(Double(verifyPolls) * verifyPoll)
@@ -396,6 +412,7 @@ final class AutoUnlockHandler {
         // 疑似密码错误：本会话锁定，绝不重试
         passwordSuspect = true
         busy = false
+        recentAutoUnlockAt = nil
         var p = password
         KeychainStore.zeroString(&p)
         Log.error("自动解锁终止：\(reason)。本次锁屏不再尝试。")
@@ -407,7 +424,10 @@ final class AutoUnlockHandler {
         var p = password
         KeychainStore.zeroString(&p)
         if success {
+            recentAutoUnlockAt = ProcessInfo.processInfo.systemUptime
             LockReasonTracker.shared.reset()
+        } else {
+            recentAutoUnlockAt = nil
         }
     }
 }

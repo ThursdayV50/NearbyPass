@@ -246,7 +246,7 @@ struct SettingsView: View {
         Section(title: "自动化行为") {
             VStack(alignment: .leading, spacing: 12) {
                 InkToggle(title: "授权弹窗出现时，确认后填入密码",
-                          subtitle: "系统弹出「输入密码以继续」或「密码」App 锁定页时自动填写",
+                          subtitle: "系统授权、触控 ID / 密码认证、「密码」App、系统设置与钥匙串解锁时自动填写",
                           isOn: Binding(get: { m.autoFill }, set: { m.setAutoFill($0) }))
 
                 Rectangle().fill(Theme.hair2).frame(height: 0.75)
@@ -258,8 +258,25 @@ struct SettingsView: View {
                 Rectangle().fill(Theme.hair2).frame(height: 0.75)
 
                 InkToggle(title: "离开后自动锁屏",
-                          subtitle: "信号持续弱于锁屏强度，达到延迟后自动锁屏",
+                          subtitle: "信号持续弱于锁屏强度，达到延迟后自动锁屏（无设备手动解锁或键鼠活跃时自动保护）",
                           isOn: Binding(get: { m.autoLock }, set: { m.setAutoLock($0) }))
+
+                if m.autoLock && m.manualUnlockProtected {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.system(size: 10))
+                        Text("当前为无设备手动解锁会话，已暂挂自动锁屏，待信任设备重新回到附近后自动恢复。")
+                            .font(Theme.text(11))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(Theme.signal)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        Theme.signal.opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: OSCorners.current.inset, style: .continuous)
+                    )
+                }
 
                 SubRow {
                     VStack(alignment: .leading, spacing: 6) {
@@ -443,7 +460,7 @@ struct SettingsView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactilePressButtonStyle())
                 .focusEffectDisabled()
                 .foregroundStyle(m.paused ? Theme.caution : Theme.ink)
                 .liquidGlassCapsule(
@@ -558,6 +575,17 @@ struct SettingsView: View {
     }
 }
 
+private struct TactilePressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.96 : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
 private struct DockBarButton: View {
     let title: String
     let symbol: String
@@ -580,9 +608,10 @@ private struct DockBarButton: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(hovered ? Color.primary.opacity(0.09) : Color.clear, in: Capsule())
+            .animation(.easeOut(duration: 0.12), value: hovered)
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactilePressButtonStyle())
         .focusEffectDisabled()
         .help(helpText ?? title)
         .onHover { hovered = $0 }

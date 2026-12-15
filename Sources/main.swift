@@ -51,6 +51,11 @@ if CommandLine.arguments.contains("--dump-diagnostics") {
     exit(0)
 }
 
+if CommandLine.arguments.contains("--dump-auth") {
+    print(AuthDialogHandler.debugDumpVisibleAuthHosts())
+    exit(0)
+}
+
 // 登录项：查看 / 设置（排查"重启后没反应"时用）
 if CommandLine.arguments.contains("--login-item-status") {
     print("登录项状态: \(LoginItem.statusText)  enabled=\(LoginItem.isEnabled)  requiresApproval=\(LoginItem.needsApproval)")

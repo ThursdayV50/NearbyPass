@@ -144,7 +144,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.refreshStatus()
         }
         PresenceMonitor.shared.onSignalPresenceChange = LockReasonTracker.shared.onPresenceChange
-        PresenceMonitor.shared.onPresenceChange = { [weak self] _ in
+        PresenceMonitor.shared.onPresenceChange = { [weak self] state in
+            AutoLockHandler.shared.onPresenceChange(state)
             self?.refreshStatus()
         }
 
@@ -156,6 +157,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 nowPresence: PresenceMonitor.shared.signalPresence
             )
             AutoUnlockHandler.shared.onSessionLocked()
+            AutoLockHandler.shared.onSessionLocked()
+        }
+        SessionMonitor.shared.onUnlock = { [weak self] in
+            AutoLockHandler.shared.onSessionUnlocked(
+                presence: PresenceMonitor.shared.presence,
+                wasAutoUnlock: AutoUnlockHandler.shared.consumeRecentAutoUnlock()
+            )
+            LockReasonTracker.shared.reset()
+            self?.refreshStatus()
         }
         SessionMonitor.shared.start()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep(_:)),
@@ -184,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let forceSettings = CommandLine.arguments.contains("--settings")
         let forceTutorial = CommandLine.arguments.contains("--tutorial")
+        let previewConfirm = CommandLine.arguments.contains("--preview-confirm")
         let firstRun = !Settings.shared.hasCompletedOnboard
 
         // 开机自启时不许弹任何窗口：登录后应该只看到菜单栏那个图标。
@@ -191,9 +202,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // （XPC_SERVICE_NAME 都是 application.com.lcg.nearbypass.*、XPC_FLAGS 都是 1），
         // 没有任何环境变量能区分；而开了登录项之后最可能的情况就是登录时自动拉起。
         // 想让它弹窗随时可以加 --settings / --tutorial。
-        let autoStarted = LoginItem.isEnabled && !forceSettings && !forceTutorial
+        let autoStarted = LoginItem.isEnabled && !forceSettings && !forceTutorial && !previewConfirm
 
-        if forceTutorial || (firstRun && !autoStarted) {
+        if previewConfirm {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                let p = PresenceMonitor.shared
+                let primary = Settings.shared.primaryDeviceID
+                let name = primary.map(p.displayName) ?? "Xiaomi 17"
+                let rssi = primary.flatMap(p.liveRSSI) ?? p.bestTrustedRSSI() ?? -54
+                ConfirmPanel.shared.show(
+                    device: name,
+                    rssi: rssi,
+                    reason: "为「密码」App 的解锁界面填入登录密码",
+                    seconds: 20,
+                    isTargetActive: { true }
+                ) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        ConfirmPanel.shared.updateStatus("等待系统验证…")
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) {
+                        ConfirmPanel.shared.updateStatus("已提交")
+                        ConfirmPanel.shared.finish(after: 0.85)
+                    }
+                }
+            }
+        } else if forceTutorial || (firstRun && !autoStarted) {
             Log.info(forceTutorial ? "命令行要求看教程" : "第一次启动，展示教程")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
                 TutorialWindow.shared.show()
@@ -343,10 +376,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if button.title != rssiText {
                 button.title = rssiText
             }
+            let protected = AutoLockHandler.shared.isManualUnlockProtected
+            let suffix = protected ? " · 手动解锁保护（暂挂自动锁屏）" : ""
             let tip = s.paused
                 ? "NearbyPass · 已暂停"
-                : (bestRSSI.map { "NearbyPass · \(p.presence.rawValue) · \($0) dBm" }
-                   ?? "NearbyPass · \(p.presence.rawValue)")
+                : ((bestRSSI.map { "NearbyPass · \(p.presence.rawValue) · \($0) dBm" }
+                   ?? "NearbyPass · \(p.presence.rawValue)") + suffix)
             if button.toolTip != tip {
                 button.toolTip = tip
             }
@@ -359,7 +394,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let p = PresenceMonitor.shared
         let s = Settings.shared
 
-        presenceItem.title = "状态：\(p.presence.symbol) \(p.presence.rawValue)"
+        let protectedSuffix = AutoLockHandler.shared.isManualUnlockProtected ? "（手动解锁保护中）" : ""
+        presenceItem.title = "状态：\(p.presence.symbol) \(p.presence.rawValue)\(protectedSuffix)"
         sessionItem.title = "会话：\(SessionMonitor.shared.state.rawValue)"
         if let r = p.bestTrustedRSSI() {
             rssiItem.title = "信号：\(r) dBm（解锁 ≥\(s.unlockThreshold) / 锁屏 ≤\(s.lockThreshold)）"
