@@ -551,7 +551,9 @@ private struct PermissionPage: View {
                     m.axTrusted ? nil : "去授权"
                 ) {
                     AX.promptTrust()
-                    Dialogs.permissionCheck()
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                        NSWorkspace.shared.open(u)
+                    }
                 }
                 divider
                 item(

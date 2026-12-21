@@ -29,7 +29,9 @@ enum Dialogs {
         alert.addButton(withTitle: "好")
         if !AX.isTrusted {
             alert.addButton(withTitle: "去授权")
-            if alert.runModal() == .alertSecondButtonReturn { AX.promptTrust() }
+            if alert.runModal() == .alertSecondButtonReturn {
+                AX.promptTrust()
+            }
         } else {
             alert.runModal()
         }

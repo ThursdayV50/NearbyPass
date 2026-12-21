@@ -283,7 +283,7 @@ final class Updater {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "有新版本 \(r.version)"
-        a.informativeText = "当前 \(Self.currentVersion)。下载后会自动安装并重启，不需要你手动替换。"
+        a.informativeText = "当前 \(Self.currentVersion)。下载后会自动安装并重启，不需要你手动替换。\n\n提示：新版本首次启动时若系统弹出钥匙串授权框，请点一次「始终允许」，之后自动解锁即可正常生效。"
         a.addButton(withTitle: "下载并安装")
         a.addButton(withTitle: "稍后")
         a.addButton(withTitle: "查看发布说明")

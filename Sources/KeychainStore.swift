@@ -32,6 +32,13 @@ final class KeychainStore {
     /// 最近一次钥匙串操作的状态。调用方据此区分「没设密码」和「钥匙串被系统拦住」。
     private(set) var lastStatus: OSStatus = errSecSuccess
 
+    /// 密码项存在但上次读取被钥匙串拒绝（如更新重签后用户误点了「拒绝」或尚未点「始终允许」）
+    var isAccessBlocked: Bool {
+        lastStatus == errSecAuthFailed
+            || lastStatus == errSecUserCanceled
+            || lastStatus == errSecInteractionNotAllowed
+    }
+
     /// hasPassword 的结果缓存。设置页每秒刷新一次，不能每秒都去敲钥匙串：
     /// 项还没被信任时会反复弹授权框。启动时的 load() 会把这里填上。
     private var cachedHasPassword: Bool?

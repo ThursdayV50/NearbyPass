@@ -22,6 +22,7 @@ final class AutoLockHandler {
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.tick()
         }
+        t.tolerance = 0.25
         RunLoop.main.add(t, forMode: .common)
         timer = t
         Log.info("自动锁屏已启用（延迟 \(Int(Settings.shared.autoLockDelay)) 秒）")
@@ -45,15 +46,20 @@ final class AutoLockHandler {
 
     private func tick() {
         let s = Settings.shared
+        let presence = PresenceMonitor.shared.presence.asCombined
+        // 只有在设备处于离开态且未被手动保护时，才查询 HID 键鼠空闲时长，日常在场零额外系统调用
+        let idle = (presence == .absent && s.autoLockEnabled && !s.paused && !policy.manualUnlockProtected)
+            ? LockReasonTracker.idleSeconds()
+            : 0
         let action = policy.evaluate(
             now: ProcessInfo.processInfo.systemUptime,
             enabled: s.autoLockEnabled,
             paused: s.paused,
             unlocked: SessionMonitor.shared.state == .unlocked,
             busy: busy,
-            presence: PresenceMonitor.shared.presence.asCombined,
+            presence: presence,
             delay: s.autoLockDelay,
-            idleSeconds: LockReasonTracker.idleSeconds()
+            idleSeconds: idle
         )
 
         switch action {

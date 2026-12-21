@@ -183,6 +183,15 @@ enum AuthPromptClassifier {
         "apple账户", "apple帳號", "icloud密码", "icloud密碼", "恢复密钥", "復原密鑰",
     ]
 
+    /// NearbyPass 自己访问登录钥匙串的授权弹窗：绝对不能尝试自动填写！
+    /// 否则去读钥匙串会同步等待该弹窗本身，直接造成主线程死锁。
+    private static let ownKeychainItemCues = [
+        "nearbypass登录密码", "nearbypass登入密碼", "nearbypass自动授权密码", "nearbypass自動授權密碼",
+    ]
+    private static let keychainWordCues = [
+        "keychain", "钥匙串", "鑰匙圈", "密钥", "密鑰",
+    ]
+
     private static let punctuation = CharacterSet(charactersIn: ".…⋯ \n\t:：")
     private static let headingSeparators = CharacterSet.whitespacesAndNewlines.union(
         CharacterSet(charactersIn: "\"“”‘’「」『』,，。!！?？·•\u{00A0}")
@@ -208,9 +217,10 @@ enum AuthPromptClassifier {
             .map(normalizeText)
             .filter { !$0.isEmpty }
 
-        // 任何宿主只要出现多个安全输入框，或明确是「创建/修改新密码」，一律拒绝
+        // 任何宿主只要出现多个安全输入框，或明确是「创建/修改新密码」，或为 NearbyPass 自己的钥匙串弹窗，一律拒绝
         if secureFields.count > 1 { return nil }
         if containsAny(in: allStaticNormalized, cues: passwordCreationCues) { return nil }
+        if isOwnKeychainPrompt(normalizedTexts: allStaticNormalized) { return nil }
 
         let fallback = buttons.first { button in
             button.buttonLabels.contains { passwordActions.contains(normalizeButtonLabel($0)) }
@@ -305,6 +315,14 @@ enum AuthPromptClassifier {
             $0 == "输入密码" || $0 == "輸入密碼" || $0 == "enterpassword"
                 || $0.contains("密码解锁") || $0.contains("密碼解鎖") || $0.contains("passwordtounlock")
         }
+    }
+
+    private static func isOwnKeychainPrompt(normalizedTexts: [String]) -> Bool {
+        if containsAny(in: normalizedTexts, cues: ownKeychainItemCues) {
+            return true
+        }
+        let joined = normalizedTexts.joined()
+        return joined.contains("nearbypass") && keychainWordCues.contains { joined.contains($0) }
     }
 
     private static func containsAny(in normalizedTexts: [String], cues: [String]) -> Bool {

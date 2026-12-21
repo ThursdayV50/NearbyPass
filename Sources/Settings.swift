@@ -5,6 +5,10 @@ final class Settings {
     static let shared = Settings()
 
     private let d = UserDefaults.standard
+    private var cachedTrustedIDs: [String] = []
+    private var cachedTrustedSet: Set<String> = []
+    private var cachedAliases: [String: String] = [:]
+    private var cachedLearnedNames: [String: String] = [:]
 
     /// 阈值允许的范围（dBm，越接近 0 越强）
     static let thresholdMin = -95
@@ -15,8 +19,9 @@ final class Settings {
     private enum K {
         static let unlockThreshold      = "unlockThreshold"
         static let lockThreshold        = "lockThreshold"
-        static let autoUnlockEnabled    = "autoUnlockEnabled"
-        static let autoLockEnabled      = "autoLockEnabled"
+        static let autoUnlockEnabled          = "autoUnlockEnabled"
+        static let unlockOnlyWhenDisplayAwake = "unlockOnlyWhenDisplayAwake"
+        static let autoLockEnabled            = "autoLockEnabled"
         static let authFillEnabled      = "authFillEnabled"
         static let autoLockDelay        = "autoLockDelay"
         static let authCooldown         = "authCooldown"
@@ -35,6 +40,7 @@ final class Settings {
             K.unlockThreshold: -60,
             K.lockThreshold: -85,
             K.autoUnlockEnabled: true,
+            K.unlockOnlyWhenDisplayAwake: false,
             K.autoLockEnabled: true,
             K.authFillEnabled: true,
             K.autoLockDelay: 45.0,
@@ -44,6 +50,10 @@ final class Settings {
             K.hasCompletedOnboard: false,
             K.wearableOnly: true
         ])
+        cachedTrustedIDs = d.stringArray(forKey: K.trustedDeviceIDs) ?? []
+        cachedTrustedSet = Set(cachedTrustedIDs)
+        cachedAliases = d.dictionary(forKey: K.deviceAliases) as? [String: String] ?? [:]
+        cachedLearnedNames = d.dictionary(forKey: K.learnedNames) as? [String: String] ?? [:]
     }
 
     // MARK: - 双阈值
@@ -78,6 +88,12 @@ final class Settings {
     var autoUnlockEnabled: Bool {
         get { d.bool(forKey: K.autoUnlockEnabled) }
         set { d.set(newValue, forKey: K.autoUnlockEnabled) }
+    }
+
+    /// 显示器休眠黑屏时不主动唤醒；仅在用户自己点亮屏幕后才自动解锁（默认关）
+    var unlockOnlyWhenDisplayAwake: Bool {
+        get { d.bool(forKey: K.unlockOnlyWhenDisplayAwake) }
+        set { d.set(newValue, forKey: K.unlockOnlyWhenDisplayAwake) }
     }
 
     var autoLockEnabled: Bool {
@@ -130,8 +146,12 @@ final class Settings {
 
     /// 信任设备（BLE UUID 或 classic: 加经典蓝牙地址）—— 任一在场即视为"人在"
     var trustedDeviceIDs: [String] {
-        get { d.stringArray(forKey: K.trustedDeviceIDs) ?? [] }
-        set { d.set(newValue, forKey: K.trustedDeviceIDs) }
+        get { cachedTrustedIDs }
+        set {
+            cachedTrustedIDs = newValue
+            cachedTrustedSet = Set(newValue)
+            d.set(newValue, forKey: K.trustedDeviceIDs)
+        }
     }
 
     /// 解锁主设备 —— 只有它能触发自动解锁
@@ -140,35 +160,39 @@ final class Settings {
         set { d.set(newValue, forKey: K.primaryDeviceID) }
     }
 
-    /// 用户给设备起的名字（key = CBPeripheral UUID）
-    /// 设备自己广播过的好名字（安卓会周期性轮换成随机串，所以记下来，别丢）
+    /// 设备自己广播过的好名字（内存缓存，避免高频 BLE 回调反复从 UserDefaults 桥接整张字典）
     var learnedNames: [String: String] {
-        get { (UserDefaults.standard.dictionary(forKey: K.learnedNames) as? [String: String]) ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: K.learnedNames) }
+        get { cachedLearnedNames }
+        set {
+            cachedLearnedNames = newValue
+            d.set(newValue, forKey: K.learnedNames)
+        }
     }
 
-    func learnedName(_ deviceID: String) -> String? { learnedNames[deviceID] }
+    func learnedName(_ deviceID: String) -> String? { cachedLearnedNames[deviceID] }
 
     func setLearnedName(_ deviceID: String, _ name: String) {
         guard !name.isEmpty else { return }
-        var d = learnedNames
-        if d[deviceID] == name { return }
-        d[deviceID] = name
-        learnedNames = d
+        if cachedLearnedNames[deviceID] == name { return }
+        cachedLearnedNames[deviceID] = name
+        d.set(cachedLearnedNames, forKey: K.learnedNames)
     }
 
     var deviceAliases: [String: String] {
-        get { d.dictionary(forKey: K.deviceAliases) as? [String: String] ?? [:] }
-        set { d.set(newValue, forKey: K.deviceAliases) }
+        get { cachedAliases }
+        set {
+            cachedAliases = newValue
+            d.set(newValue, forKey: K.deviceAliases)
+        }
     }
 
     func alias(_ deviceID: String) -> String? {
-        let a = deviceAliases[deviceID]
+        let a = cachedAliases[deviceID]
         return (a?.isEmpty == false) ? a : nil
     }
 
     func setAlias(_ deviceID: String, _ name: String?) {
-        var m = deviceAliases
+        var m = cachedAliases
         if let n = name, !n.isEmpty { m[deviceID] = n } else { m.removeValue(forKey: deviceID) }
         deviceAliases = m
     }
@@ -181,7 +205,7 @@ final class Settings {
     // MARK: - 辅助
 
     func isTrusted(_ deviceID: String) -> Bool {
-        trustedDeviceIDs.contains(deviceID)
+        cachedTrustedSet.contains(deviceID)
     }
 
     func setTrusted(_ deviceID: String, _ trusted: Bool) {
@@ -190,7 +214,10 @@ final class Settings {
             if !list.contains(deviceID) { list.append(deviceID) }
         } else {
             list.removeAll { $0 == deviceID }
-            if primaryDeviceID == deviceID { primaryDeviceID = list.first { !ClassicObservation.isClassic($0) } }
+            // 兼容经典蓝牙安卓手机：取消勾选当前主设备时，优先顺延给剩余已勾选设备（不再排除经典蓝牙）
+            if primaryDeviceID == deviceID {
+                primaryDeviceID = list.first
+            }
         }
         trustedDeviceIDs = list
     }

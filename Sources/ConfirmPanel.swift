@@ -227,13 +227,19 @@ private struct ConfirmPanelView: View {
             .background(WindowDragHandle())
 
         if #available(macOS 26.0, *) {
+            // 外层容器使用 .regular（按钮保留原生交互玻璃），阴影走纯矢量 shadowPath，拖窗 120fps 零卡顿
             inner
-                .glassEffect(.regular.interactive(), in: shape)
-                .shadow(
-                    color: .black.opacity(colorScheme == .dark ? 0.34 : 0.14),
-                    radius: 18,
-                    y: 8
-                )
+                .glassEffect(.regular, in: shape)
+                .background {
+                    shape
+                        .fill(Color.black.opacity(0.001))
+                        .shadow(
+                            color: .black.opacity(colorScheme == .dark ? 0.32 : 0.13),
+                            radius: 16,
+                            y: 7
+                        )
+                        .allowsHitTesting(false)
+                }
         } else {
             inner
                 .background {
@@ -618,7 +624,9 @@ final class ConfirmPanel {
             )
         }
         let host = MainActor.assumeIsolated {
-            ConfirmHostingView(rootView: ConfirmPanelView(model: vm))
+            let h = ConfirmHostingView(rootView: ConfirmPanelView(model: vm))
+            h.sizingOptions = []
+            return h
         }
         host.frame = NSRect(origin: .zero, size: windowSize)
         p.contentView = host

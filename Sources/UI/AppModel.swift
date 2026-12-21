@@ -34,11 +34,44 @@ struct DeviceVM: Identifiable, Equatable {
     }
 }
 
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case devices
+    case automation
+    case general
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .devices:     return "设备"
+        case .automation:  return "自动化"
+        case .general:     return "通用"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .devices:     return "iphone.radiowaves.left.and.right"
+        case .automation:  return "bolt.fill"
+        case .general:     return "gearshape"
+        }
+    }
+
+    var shortcutKey: KeyEquivalent {
+        switch self {
+        case .devices:     return "1"
+        case .automation:  return "2"
+        case .general:     return "3"
+        }
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     static let shared = AppModel()
 
-    // 顶部
+    // 导航与顶部
+    @Published var selectedTab: SettingsTab = .devices
     @Published var presenceText: String = "未知"
     @Published var presenceState: PresenceState = .unknown
     @Published var presenceDot: Color = .gray
@@ -108,6 +141,7 @@ final class AppModel: ObservableObject {
     // 行为
     @Published var autoFill = Settings.shared.authFillEnabled
     @Published var autoUnlock = Settings.shared.autoUnlockEnabled
+    @Published var unlockOnlyWhenDisplayAwake = Settings.shared.unlockOnlyWhenDisplayAwake
     @Published var autoLock = Settings.shared.autoLockEnabled
     @Published var cooldown: Double = Settings.shared.authCooldown
     @Published var delay: Double = Settings.shared.autoLockDelay
@@ -115,7 +149,9 @@ final class AppModel: ObservableObject {
     // 权限 / 状态
     @Published var axTrusted = false
     @Published var hasPassword = false
+    @Published var keychainBlocked = false
     @Published var manualUnlockProtected = false
+    @Published var manualLockProtected = false
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published var launchAtLogin = LoginItem.isEnabled || LoginItem.needsApproval
     @Published var loginItemNeedsApproval = LoginItem.needsApproval
@@ -263,14 +299,21 @@ final class AppModel: ObservableObject {
         if lockThreshold != s.lockThreshold { lockThreshold = s.lockThreshold }
         if autoFill != s.authFillEnabled { autoFill = s.authFillEnabled }
         if autoUnlock != s.autoUnlockEnabled { autoUnlock = s.autoUnlockEnabled }
+        if unlockOnlyWhenDisplayAwake != s.unlockOnlyWhenDisplayAwake {
+            unlockOnlyWhenDisplayAwake = s.unlockOnlyWhenDisplayAwake
+        }
         if autoLock != s.autoLockEnabled { autoLock = s.autoLockEnabled }
         if cooldown != s.authCooldown { cooldown = s.authCooldown }
         if delay != s.autoLockDelay { delay = s.autoLockDelay }
 
         let nextHasPassword = KeychainStore.shared.hasPassword()
         if hasPassword != nextHasPassword { hasPassword = nextHasPassword }
+        let nextKeychainBlocked = KeychainStore.shared.isAccessBlocked
+        if keychainBlocked != nextKeychainBlocked { keychainBlocked = nextKeychainBlocked }
         let nextManualProtected = AutoLockHandler.shared.isManualUnlockProtected
         if manualUnlockProtected != nextManualProtected { manualUnlockProtected = nextManualProtected }
+        let nextManualLockProtected = LockReasonTracker.shared.reason == .manual
+        if manualLockProtected != nextManualLockProtected { manualLockProtected = nextManualLockProtected }
     }
 
     private static func dot(for p: PresenceState) -> Color {
@@ -357,6 +400,10 @@ final class AppModel: ObservableObject {
 
     func setAutoFill(_ v: Bool) { Settings.shared.authFillEnabled = v; refresh() }
     func setAutoUnlock(_ v: Bool) { Settings.shared.autoUnlockEnabled = v; refresh() }
+    func setUnlockOnlyWhenDisplayAwake(_ v: Bool) {
+        Settings.shared.unlockOnlyWhenDisplayAwake = v
+        refresh()
+    }
     func setAutoLock(_ v: Bool) { Settings.shared.autoLockEnabled = v; refresh() }
     func setCooldown(_ v: Double) { Settings.shared.authCooldown = v; refresh() }
     func setDelay(_ v: Double) { Settings.shared.autoLockDelay = v; refresh() }
@@ -370,14 +417,38 @@ final class AppModel: ObservableObject {
     }
     func rescan() { PresenceMonitor.shared.rescan(); refresh() }
 
+    /// 钥匙串访问曾被拒绝时，在后台线程重新触发一次系统钥匙串弹窗供用户点「始终允许」
+    func retryKeychainAccess() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let pw = KeychainStore.shared.load() {
+                Log.shared.registerSecret(pw)
+            }
+            DispatchQueue.main.async {
+                self.refresh()
+            }
+        }
+    }
+
     /// 现在这一刻如果锁屏，会不会自动解锁
     var unlockPrediction: (text: String, ok: Bool) {
+        if !autoUnlock {
+            return ("锁屏后自动解锁已关闭", false)
+        }
+        if primaryName.isEmpty {
+            return ("未设 ★ 主设备 · 锁屏不会自动解锁", false)
+        }
+        if manualLockProtected {
+            return ("手动锁屏保护中 · 待离开后再回来恢复解锁", false)
+        }
         // 和场里那个点、列表那一行同源，否则会出现"点在外环却说要解锁"
         let live = devices.first(where: { $0.primary })?.rssi ?? bestRSSI
         guard let best = live else {
-            return ("还没收到任何信任设备的信号", false)
+            return ("还没收到 ★ 主设备的信号", false)
         }
         if best >= unlockThreshold {
+            if unlockOnlyWhenDisplayAwake {
+                return ("此刻若锁屏 · 亮屏后自动解锁（黑屏不唤醒）", true)
+            }
             return ("此刻若锁屏 · 会自动解锁（当前 \(best) ≥ \(unlockThreshold) dBm）", true)
         }
         return ("此刻若锁屏 · 不会自动解锁（当前 \(best) < \(unlockThreshold) dBm）", false)

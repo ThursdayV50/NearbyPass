@@ -108,7 +108,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // 动态菜单项
     private var presenceItem: NSMenuItem!
     private var sessionItem: NSMenuItem!
-    private var rssiItem: NSMenuItem!
     private var fillItem: NSMenuItem!
     private var unlockItem: NSMenuItem!
     private var lockItem: NSMenuItem!
@@ -160,12 +159,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             AutoLockHandler.shared.onSessionLocked()
         }
         SessionMonitor.shared.onUnlock = { [weak self] in
+            let wasAuto = AutoUnlockHandler.shared.consumeRecentAutoUnlock()
+            AutoUnlockHandler.shared.onSessionUnlocked()
             AutoLockHandler.shared.onSessionUnlocked(
                 presence: PresenceMonitor.shared.presence,
-                wasAutoUnlock: AutoUnlockHandler.shared.consumeRecentAutoUnlock()
+                wasAutoUnlock: wasAuto
             )
             LockReasonTracker.shared.reset()
             self?.refreshStatus()
+        }
+        SessionMonitor.shared.onDisplayWake = {
+            AutoUnlockHandler.shared.onDisplayDidWake()
         }
         SessionMonitor.shared.start()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep(_:)),
@@ -178,11 +182,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AuthDialogHandler.shared.start()
         Updater.shared.startScheduling()
 
-        // 每秒刷新（只改文字，不重建菜单）
-        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+        // 状态变更已由 PresenceMonitor.onUpdate / SessionMonitor.onChange 实时推送，
+        // 这里仅留 3 秒 .default 兜底定时器（拖动/滚动时自动避让，降低常驻唤醒）
+        let t = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refreshStatus()
         }
-        RunLoop.main.add(t, forMode: .common)
+        t.tolerance = 0.8
+        RunLoop.main.add(t, forMode: .default)
         statusTimer = t
 
         refreshStatus()
@@ -303,40 +309,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sessionItem.isEnabled = false
         menu.addItem(sessionItem)
 
-        rssiItem = makeItem("信号：—", nil)
-        rssiItem.isEnabled = false
-        menu.addItem(rssiItem)
-
         menu.addItem(.separator())
 
-        fillItem = makeItem("授权弹窗自动填密码", #selector(toggleAuthFill))
+        fillItem = makeItem("授权弹窗自动填密", #selector(toggleAuthFill))
         menu.addItem(fillItem)
 
         unlockItem = makeItem("锁屏自动解锁", #selector(toggleAutoUnlock))
         menu.addItem(unlockItem)
 
-        lockItem = makeItem("远离自动锁屏", #selector(toggleAutoLock))
+        lockItem = makeItem("离开自动锁屏", #selector(toggleAutoLock))
         menu.addItem(lockItem)
-
-        loginItem = makeItem("登录时自动启动", #selector(toggleLoginItem))
-        menu.addItem(loginItem)
-
-        menu.addItem(.separator())
 
         pauseItem = makeItem("暂停全部", #selector(togglePaused))
         menu.addItem(pauseItem)
 
         menu.addItem(.separator())
 
-        menu.addItem(makeItem("设置…", #selector(openSettings), ","))
-        menu.addItem(makeItem("使用教程…", #selector(openTutorial)))
-        menu.addItem(makeItem("权限自检…", #selector(showDiagnostics)))
-        menu.addItem(makeItem("检查更新…", #selector(checkUpdate)))
-        menu.addItem(makeItem("查看日志", #selector(openLog)))
-        menu.addItem(makeItem("导出诊断日志…", #selector(exportDiagnostics)))
+        menu.addItem(makeItem("打开 NearbyPass…", #selector(openSettings), ","))
 
+        // 低频项统一收进「更多」子菜单，保持一级菜单高频直达、清爽好找
+        let moreMenu = NSMenu(title: "更多")
+        loginItem = makeItem("登录时自动启动", #selector(toggleLoginItem))
+        moreMenu.addItem(loginItem)
+        moreMenu.addItem(.separator())
+        moreMenu.addItem(makeItem("使用教程…", #selector(openTutorial)))
+        moreMenu.addItem(makeItem("检查更新…", #selector(checkUpdate)))
+        moreMenu.addItem(makeItem("给项目点 Star…", #selector(openGitHub)))
+        moreMenu.addItem(.separator())
+        moreMenu.addItem(makeItem("权限自检…", #selector(showDiagnostics)))
+        moreMenu.addItem(makeItem("导出诊断日志…", #selector(exportDiagnostics)))
+        moreMenu.addItem(makeItem("查看原始日志", #selector(openLog)))
         installItem = makeItem("安装到「应用程序」", #selector(installToApplications))
-        menu.addItem(installItem)
+        moreMenu.addItem(installItem)
+
+        let moreItem = NSMenuItem(title: "更多", action: nil, keyEquivalent: "")
+        moreItem.submenu = moreMenu
+        menu.addItem(moreItem)
 
         menu.addItem(.separator())
         menu.addItem(makeItem("退出 NearbyPass", #selector(quit), "q"))
@@ -376,8 +384,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if button.title != rssiText {
                 button.title = rssiText
             }
-            let protected = AutoLockHandler.shared.isManualUnlockProtected
-            let suffix = protected ? " · 手动解锁保护（暂挂自动锁屏）" : ""
+            let unlockProtected = AutoLockHandler.shared.isManualUnlockProtected
+            let lockProtected = LockReasonTracker.shared.reason == .manual
+            let suffix: String = {
+                if unlockProtected { return " · 手动解锁保护（暂挂自动锁屏）" }
+                if lockProtected { return " · 主动锁屏保护（暂挂自动解锁）" }
+                return ""
+            }()
             let tip = s.paused
                 ? "NearbyPass · 已暂停"
                 : ((bestRSSI.map { "NearbyPass · \(p.presence.rawValue) · \($0) dBm" }
@@ -394,17 +407,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let p = PresenceMonitor.shared
         let s = Settings.shared
 
-        let protectedSuffix = AutoLockHandler.shared.isManualUnlockProtected ? "（手动解锁保护中）" : ""
-        presenceItem.title = "状态：\(p.presence.symbol) \(p.presence.rawValue)\(protectedSuffix)"
-        sessionItem.title = "会话：\(SessionMonitor.shared.state.rawValue)"
+        let protectedSuffix: String = {
+            if s.paused { return "（已暂停）" }
+            if AutoLockHandler.shared.isManualUnlockProtected { return "（手动解锁保护中）" }
+            if LockReasonTracker.shared.reason == .manual { return "（主动锁屏保护中）" }
+            return ""
+        }()
         if let r = p.bestTrustedRSSI() {
-            rssiItem.title = "信号：\(r) dBm（解锁 ≥\(s.unlockThreshold) / 锁屏 ≤\(s.lockThreshold)）"
-        } else if s.trustedDeviceIDs.contains(where: ClassicObservation.isClassic) {
-            rssiItem.title = "经典蓝牙按可达性判断 · 等待连接或信号读数"
-        } else if s.isConfigured {
-            rssiItem.title = "信号：无（信任设备当前无广播）"
+            presenceItem.title = "\(p.presence.symbol) \(p.presence.rawValue) · \(r) dBm\(protectedSuffix)"
+            sessionItem.title = "会话：\(SessionMonitor.shared.state.rawValue) · 解锁 ≥\(s.unlockThreshold) / 锁屏 ≤\(s.lockThreshold)"
         } else {
-            rssiItem.title = "信号：尚未选择信任设备"
+            presenceItem.title = "\(p.presence.symbol) \(p.presence.rawValue)\(protectedSuffix)"
+            if s.trustedDeviceIDs.contains(where: ClassicObservation.isClassic) {
+                sessionItem.title = "会话：\(SessionMonitor.shared.state.rawValue) · 等待经典蓝牙读数"
+            } else if s.isConfigured {
+                sessionItem.title = "会话：\(SessionMonitor.shared.state.rawValue) · 暂无信号"
+            } else {
+                sessionItem.title = "尚未选择信任设备"
+            }
         }
 
         fillItem.state = s.authFillEnabled ? .on : .off
@@ -490,38 +510,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Updater.shared.checkInteractive()
     }
 
+    @objc private func openGitHub() {
+        if let url = URL(string: "https://github.com/ThursdayV50/NearbyPass") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     @objc private func showDiagnostics() {
-        let ax = AX.isTrusted ? "✅ 已授权" : "❌ 未授权"
-        let bt: String
-        switch PresenceMonitor.shared.bluetoothState {
-        case .poweredOn: bt = "✅ 正常"
-        case .poweredOff: bt = "❌ 已关闭"
-        case .unauthorized: bt = "❌ 未授权"
-        case .unsupported: bt = "❌ 不支持"
-        default: bt = "⏳ \(PresenceMonitor.shared.bluetoothState.rawValue)"
-        }
-        let pw = KeychainStore.shared.hasPassword() ? "✅ 已保存（登录钥匙串）" : "❌ 未设置"
-        let cfg = Settings.shared.isConfigured ? "✅ 已配置" : "❌ 未配置"
-
-        let alert = NSAlert()
-        alert.messageText = "权限自检"
-        alert.informativeText = """
-        辅助功能：\(ax)
-        蓝牙：\(bt)
-        密码：\(pw)
-        信任设备：\(cfg)
-
-        辅助功能权限是三个功能的基础，未授权时无法合成键盘事件。
-        """
-        alert.addButton(withTitle: "好")
-        if !AX.isTrusted {
-            alert.addButton(withTitle: "去授权")
-            if alert.runModal() == .alertSecondButtonReturn {
-                AX.promptTrust()
-            }
-        } else {
-            alert.runModal()
-        }
+        Dialogs.permissionCheck()
     }
 
     /// 没有可见窗口时再次打开 App（Dock 已在、菜单栏图标已隐藏）都会走到这里

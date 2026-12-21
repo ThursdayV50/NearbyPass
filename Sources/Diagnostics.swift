@@ -42,6 +42,7 @@ enum Diagnostics {
         }
         out += "阈值: 解锁 \(s.unlockThreshold) dBm / 锁屏 \(s.lockThreshold) dBm\n"
         out += "行为: 自动填密=\(onoff(s.authFillEnabled)) 自动解锁=\(onoff(s.autoUnlockEnabled)) " +
+               "不主动亮屏=\(onoff(s.unlockOnlyWhenDisplayAwake)) " +
                "自动锁屏=\(onoff(s.autoLockEnabled)) 冷却=\(Int(s.authCooldown))s " +
                "延迟=\(Int(s.autoLockDelay))s 暂停=\(onoff(s.paused))\n"
         if AutoLockHandler.shared.isManualUnlockProtected {

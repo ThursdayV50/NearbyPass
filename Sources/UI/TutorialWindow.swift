@@ -74,10 +74,13 @@ final class TutorialWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        // 关窗也视为看过，避免每次都弹
+        // 关窗也视为看过，避免每次都弹；若设置窗口未打开，同步停掉 AppModel 每秒刷新防后台空转
         if !Settings.shared.hasCompletedOnboard {
             Settings.shared.hasCompletedOnboard = true
         }
         window = nil
+        if !SettingsWindow.shared.isVisible {
+            AppModel.shared.stop()
+        }
     }
 }

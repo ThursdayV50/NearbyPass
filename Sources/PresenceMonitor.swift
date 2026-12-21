@@ -112,6 +112,9 @@ final class PresenceMonitor: NSObject {
     private var nextClassicProbe: TimeInterval = 0
     private var classicSleeping = false
     private var lastDiscoverNotify: TimeInterval = 0
+    /// 高频 BLE 回调路径缓存已知设备 ID 集合，避免每秒几十次陌生广播包反复查 UserDefaults
+    private var cachedTrustedIDs: Set<String> = Set(Settings.shared.trustedDeviceIDs)
+    private var cachedNamedIDs: Set<String> = Set(Settings.shared.deviceAliases.keys).union(Settings.shared.learnedNames.keys)
     private var searchTargets: Set<String>?
     private var attemptedNames: Set<String> = []
     private var activeSearchRead: String?
@@ -149,6 +152,7 @@ final class PresenceMonitor: NSObject {
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.sampleTick()
         }
+        t.tolerance = 0.25
         RunLoop.main.add(t, forMode: .common)
         sampleTimer = t
     }
@@ -546,6 +550,8 @@ final class PresenceMonitor: NSObject {
     private func sampleTick() {
         let now = Date()
         let trustedNow = Set(Settings.shared.trustedDeviceIDs)
+        cachedTrustedIDs = trustedNow
+        cachedNamedIDs = Set(Settings.shared.deviceAliases.keys).union(Settings.shared.learnedNames.keys)
         for (id, var d) in devices {
             let age = now.timeIntervalSince(d.lastSeen)
             // 长时间没广播、又不是信任设备 → 直接从列表里移除；
@@ -794,14 +800,13 @@ extension PresenceMonitor: CBCentralManagerDelegate {
         let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
         let name = (advName?.isEmpty == false ? advName! : (periphName ?? "未知设备"))
 
-        // 未勾选、无可读名称、且信号很弱的匿名广播（多为邻居设备或路过信标）直接忽略
-        let known = devices[id] != nil
-            || Settings.shared.isTrusted(id)
-            || Settings.shared.alias(id) != nil
-            || Settings.shared.learnedName(id) != nil
-        let hasReadableName = Self.isHumanName(name) || (periphName.map(Self.isHumanName) ?? false)
-        if !known && !hasReadableName && rssi < unnamedMinRSSI {
-            return
+        // 未勾选、无可读名称、且信号很弱的匿名广播（多为邻居设备或路过信标）直接纯内存快速丢弃
+        let isTrustedCached = cachedTrustedIDs.contains(id)
+        if devices[id] == nil && !isTrustedCached && !cachedNamedIDs.contains(id) {
+            let hasReadableName = Self.isHumanName(name) || (periphName.map(Self.isHumanName) ?? false)
+            if !hasReadableName && rssi < unnamedMinRSSI {
+                return
+            }
         }
 
         // 广播包和 scan response 是分开来的：有的包带服务号、有的不带。
@@ -856,7 +861,8 @@ extension PresenceMonitor: CBCentralManagerDelegate {
         }
 
         // 仅信任设备的广播会影响在场状态，避免周围几十台无关 BLE 广播每秒触发上百次主线程刷新
-        if Settings.shared.isTrusted(id) {
+        if isTrustedCached || Settings.shared.isTrusted(id) {
+            cachedTrustedIDs.insert(id)
             recomputePresence()
             let nowMono = ProcessInfo.processInfo.systemUptime
             if nowMono - lastDiscoverNotify >= 0.35 {

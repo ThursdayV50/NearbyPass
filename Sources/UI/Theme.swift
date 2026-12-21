@@ -145,19 +145,203 @@ struct SubRow<Content: View>: View {
     }
 }
 
-// MARK: - 原生开关行
+// MARK: - 指向浮现液态玻璃提示（零布局抖动、零裁切、不抢焦点）
+
+struct HoverTipItem: Equatable {
+    let text: String
+    let anchorRect: CGRect
+}
+
+@MainActor
+final class HoverTipController: ObservableObject {
+    @Published private(set) var current: HoverTipItem?
+    private var showWork: DispatchWorkItem?
+    private var hideWork: DispatchWorkItem?
+
+    func enter(text: String, rect: CGRect) {
+        hideWork?.cancel()
+        hideWork = nil
+        showWork?.cancel()
+
+        // 已有气泡展示时直接丝滑切过去，首次浮现加 120ms 轻防抖避免快速划过乱闪
+        let delay: TimeInterval = current == nil ? 0.12 : 0.03
+        let work = DispatchWorkItem { [weak self] in
+            withAnimation(.spring(duration: 0.22, bounce: 0)) {
+                self?.current = HoverTipItem(text: text, anchorRect: rect)
+            }
+        }
+        showWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func exit(text: String) {
+        showWork?.cancel()
+        showWork = nil
+        hideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.current?.text == text else { return }
+            withAnimation(.easeOut(duration: 0.14)) {
+                self.current = nil
+            }
+        }
+        hideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
+    }
+
+    func clear() {
+        showWork?.cancel()
+        hideWork?.cancel()
+        current = nil
+    }
+}
+
+private struct HoverTipControllerKey: EnvironmentKey {
+    static let defaultValue: HoverTipController? = nil
+}
+
+extension EnvironmentValues {
+    var hoverTipController: HoverTipController? {
+        get { self[HoverTipControllerKey.self] }
+        set { self[HoverTipControllerKey.self] = newValue }
+    }
+}
+
+struct HoverTipModifier: ViewModifier {
+    let tip: String?
+    let spaceName: String
+    @Environment(\.hoverTipController) private var controller
+    @State private var frame: CGRect = .zero
+
+    func body(content: Content) -> some View {
+        if let tip, !tip.isEmpty {
+            content
+                .background {
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { frame = geo.frame(in: .named(spaceName)) }
+                            .onChange(of: geo.frame(in: .named(spaceName))) { _, next in
+                                frame = next
+                            }
+                    }
+                }
+                .onHover { hovering in
+                    if hovering {
+                        controller?.enter(text: tip, rect: frame)
+                    } else {
+                        controller?.exit(text: tip)
+                    }
+                }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func hoverTip(_ text: String?, in spaceName: String = "settingsRightPane") -> some View {
+        modifier(HoverTipModifier(tip: text, spaceName: spaceName))
+    }
+}
+
+/// 渲染在容器顶层的单实例液态玻璃提示气泡（自动避开上下边缘、不遮挡点击）
+struct HoverTipOverlay: View {
+    @ObservedObject var controller: HoverTipController
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { geo in
+            if let item = controller.current {
+                let showBelow = item.anchorRect.minY < 66
+                let bubbleMaxW = min(320, max(200, geo.size.width - 40))
+                let centerX = min(
+                    max(bubbleMaxW / 2 + 16, item.anchorRect.midX),
+                    geo.size.width - bubbleMaxW / 2 - 16
+                )
+                let yPos = showBelow
+                    ? min(geo.size.height - 32, item.anchorRect.maxY + 22)
+                    : max(26, item.anchorRect.minY - 22)
+
+                tipBubble(item.text, maxWidth: bubbleMaxW)
+                    .position(x: centerX, y: yPos)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.95))
+                    )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
+    private func tipBubble(_ text: String, maxWidth: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let label = HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.signal)
+                .padding(.top, 1.5)
+            Text(text)
+                .font(Theme.text(11, .medium))
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .frame(maxWidth: maxWidth, alignment: .leading)
+
+        if #available(macOS 26.0, *) {
+            label
+                .glassEffect(.regular, in: shape)
+                .background {
+                    shape
+                        .fill(Color.black.opacity(0.001))
+                        .shadow(
+                            color: .black.opacity(colorScheme == .dark ? 0.34 : 0.14),
+                            radius: 12,
+                            y: 4
+                        )
+                }
+        } else {
+            label
+                .background {
+                    shape
+                        .fill(.regularMaterial)
+                        .shadow(
+                            color: .black.opacity(colorScheme == .dark ? 0.34 : 0.14),
+                            radius: 12,
+                            y: 4
+                        )
+                }
+                .overlay(shape.strokeBorder(Theme.specularBorder, lineWidth: 0.9))
+        }
+    }
+}
+
+// MARK: - 原生开关行（单行极简，说明支持指向浮现）
 
 struct InkToggle: View {
     let title: String
     var subtitle: String? = nil
+    var tip: String? = nil
     @Binding var isOn: Bool
+    @State private var hovered = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(Theme.text(12.5, .medium))
-                    .foregroundStyle(Theme.ink)
+                HStack(spacing: 5) {
+                    Text(title)
+                        .font(Theme.text(12.5, .medium))
+                        .foregroundStyle(Theme.ink)
+                    if tip != nil {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(hovered ? Theme.ink2 : Theme.ink4)
+                            .animation(.easeOut(duration: 0.14), value: hovered)
+                    }
+                }
                 if let subtitle {
                     Text(subtitle)
                         .font(Theme.text(11))
@@ -172,6 +356,9 @@ struct InkToggle: View {
                 .controlSize(.small)
                 .tint(Theme.switchOn)
         }
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+        .hoverTip(tip)
     }
 }
 

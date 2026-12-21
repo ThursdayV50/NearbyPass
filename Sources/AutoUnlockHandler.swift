@@ -52,6 +52,8 @@ final class AutoUnlockHandler {
     /// 界面没就绪（屏保没退、密码框还没出来）导致的重试次数
     private var transientRetries = 0
     private let maxTransientRetries = 3
+    /// 显示器休眠不主动唤醒闸门
+    private var displayGate = AutoUnlockDisplayGate()
     /// 锁屏界面真正的提交按钮叫 login（挂在 AXDescription 上），
     /// Return 在锁屏界面并不一定触发提交，所以优先按按钮。
     private static let submitLabels = ["login", "登录", "解锁", "Unlock", "unlock", "好", "确定"]
@@ -59,15 +61,28 @@ final class AutoUnlockHandler {
     private init() {}
 
     func start() {
+        if SessionMonitor.shared.state == .locked {
+            ensureTimerRunning()
+        }
+        Log.info("自动解锁已启用（需 ≥\(Settings.shared.unlockThreshold)dBm 持续 \(Int(requireStrongFor)) 秒，仅锁屏期间运行轮询）")
+    }
+
+    private func ensureTimerRunning() {
+        guard timer == nil else { return }
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.tick()
         }
+        t.tolerance = 0.2
         RunLoop.main.add(t, forMode: .common)
         timer = t
-        Log.info("自动解锁已启用（需 ≥\(Settings.shared.unlockThreshold)dBm 持续 \(Int(requireStrongFor)) 秒）")
     }
 
-    /// 每次锁屏开始时重置会话内状态
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    /// 每次锁屏开始时重置会话内状态并启动锁屏轮询
     func onSessionLocked() {
         attemptedThisSession = false
         passwordSuspect = false
@@ -77,6 +92,24 @@ final class AutoUnlockHandler {
         fastSince = nil
         unlockStartedAt = nil
         recentAutoUnlockAt = nil
+        displayGate.reset()
+        ensureTimerRunning()
+    }
+
+    /// 屏幕已解锁：立即停止 1 秒解锁定时器，日常使用时零唤醒功耗
+    func onSessionUnlocked() {
+        stopTimer()
+        reset()
+        displayGate.reset()
+    }
+
+    /// 显示器被用户手动点亮时调用：若处于「不主动唤醒」模式，尽快复检是否需要解锁
+    func onDisplayDidWake() {
+        displayGate.reset()
+        guard SessionMonitor.shared.state == .locked else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.tick()
+        }
     }
 
     /// 判断刚刚发生的解锁是否由 NearbyPass 自动解锁触发，并消费该标记
@@ -133,6 +166,21 @@ final class AutoUnlockHandler {
             return
         }
 
+        // 若开启「屏幕休眠时不主动唤醒」，黑屏状态下绝不亮屏也不开始计时，等用户手动点亮屏幕
+        switch displayGate.evaluate(
+            onlyWhenDisplayAwake: s.unlockOnlyWhenDisplayAwake,
+            displayAsleep: SessionMonitor.displayAsleep
+        ) {
+        case .waitForManualWake(let shouldLog):
+            if shouldLog {
+                Log.info("显示器休眠中，已开启「屏幕休眠时不主动唤醒」，等待手动点亮屏幕后再自动解锁")
+            }
+            reset()
+            return
+        case .allow:
+            break
+        }
+
         // 强信号快通道：信号明显强于阈值，说明人已经贴回来，1 秒即可
         if rssi >= s.unlockThreshold + strongMargin {
             if fastSince == nil {
@@ -169,6 +217,19 @@ final class AutoUnlockHandler {
     }
 
     private func fire() {
+        let allowDisplayWake: Bool
+        switch displayGate.evaluate(
+            onlyWhenDisplayAwake: Settings.shared.unlockOnlyWhenDisplayAwake,
+            displayAsleep: SessionMonitor.displayAsleep
+        ) {
+        case .waitForManualWake:
+            Log.info("显示器已进入休眠且开启了「不主动唤醒」，取消本次自动解锁")
+            reset()
+            return
+        case .allow(let wakeDisplay):
+            allowDisplayWake = wakeDisplay
+        }
+
         guard let password = KeychainStore.shared.load() else {
             if KeychainStore.shared.lastStatus == errSecInteractionNotAllowed {
                 // 钥匙串项还没被本次运行信任（例如刚换了签名），锁屏时没人能点授权框。
@@ -185,11 +246,13 @@ final class AutoUnlockHandler {
         busy = true
         attemptedThisSession = true
         unlockStartedAt = Date()
-        Log.info("开始自动解锁")
+        Log.info("开始自动解锁\(allowDisplayWake ? "" : "（屏幕已亮，不主动唤醒）")")
 
         // 不再固定等待：唤醒后立刻开始轮询密码框，出现就写
-        SessionMonitor.wakeDisplay()
-        injectPassword(password)
+        if allowDisplayWake {
+            SessionMonitor.wakeDisplay()
+        }
+        injectPassword(password, allowDisplayWake: allowDisplayWake)
     }
 
     /// 所有 loginwindow 进程。锁屏界面和登录窗口前置 UI 可能各有一个，
@@ -207,7 +270,7 @@ final class AutoUnlockHandler {
         return text.split(separator: "\n").compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
     }
 
-    private func injectPassword(_ password: String) {
+    private func injectPassword(_ password: String, allowDisplayWake: Bool) {
         let pids = loginWindowPids()
         guard !pids.isEmpty else {
             // loginwindow 还没起来，等一下再说，不算失败
@@ -223,7 +286,7 @@ final class AutoUnlockHandler {
         // 所以每次尝试之前都敲一下，不管屏保在不在。
         let screenSaver = screensaverRunning()
         if screenSaver { Log.info("检测到屏保正在运行，先退出屏保") }
-        nudgeUserInput()
+        nudgeUserInput(allowDisplayWake: allowDisplayWake)
         let fieldDeadline = Date().addingTimeInterval((screenSaver ? 8 : 6) + Double(transientRetries) * 4)
 
         findSecureField(pids: pids, deadline: fieldDeadline) { [weak self] found in
@@ -374,16 +437,21 @@ final class AutoUnlockHandler {
         }
     }
 
-    /// 唤醒锁屏界面：屏幕黑着（blackshield）时密码框根本不存在，得先点亮它
-    private func nudgeUserInput() {
-        // 合成按键点亮不了 blackshield 状态的显示器——系统只认「声明用户活动」。
-        // 这一步会真正把显示器唤醒，锁屏界面这才开始建窗口。
-        var assertion: IOPMAssertionID = 0
-        _ = IOPMAssertionDeclareUserActivity("NearbyPass 唤醒锁屏界面" as CFString,
-                                            kIOPMUserActiveLocal, &assertion)
+    /// 唤醒锁屏界面：屏幕黑着（blackshield）时密码框根本不存在，得先点亮它；
+    /// 当 allowDisplayWake == false 时，绝不发送唤醒断言，且仅在屏幕已亮时轻敲 Shift 退掉时钟/屏保层。
+    private func nudgeUserInput(allowDisplayWake: Bool) {
+        if allowDisplayWake {
+            // 合成按键点亮不了 blackshield 状态的显示器——系统只认「声明用户活动」。
+            // 这一步会真正把显示器唤醒，锁屏界面这才开始建窗口。
+            var assertion: IOPMAssertionID = 0
+            _ = IOPMAssertionDeclareUserActivity("NearbyPass 唤醒锁屏界面" as CFString,
+                                                kIOPMUserActiveLocal, &assertion)
+            usleep(120_000)
+        } else if SessionMonitor.displayAsleep {
+            return
+        }
 
         // 再补一次真实输入事件：让屏保或锁屏控制器把界面推到「输入密码」那一态
-        usleep(120_000)
         let src = CGEventSource(stateID: .hidSystemState)
         src?.localEventsSuppressionInterval = 0
         let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Shift), keyDown: true)

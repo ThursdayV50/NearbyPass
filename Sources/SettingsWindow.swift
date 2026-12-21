@@ -14,7 +14,10 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     var isVisible: Bool { window?.isVisible ?? false }
 
-    func show() {
+    func show(tab: SettingsTab? = nil) {
+        if let tab {
+            AppModel.shared.selectedTab = tab
+        }
         if let w = window {
             NSApp.activate(ignoringOtherApps: true)
             w.makeKeyAndOrderFront(nil)
@@ -29,8 +32,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let cap = UserDefaults.standard.double(forKey: "windowHeightCap")
         let maxH = (cap > 0 ? cap : screen.height - 64)
-        let width: CGFloat = 880
-        let height = max(560, min(680, maxH))
+        let width: CGFloat = 900
+        let height = max(560, min(640, maxH))
 
         let size = NSSize(width: width, height: height)
         let w = NSWindow(
@@ -47,7 +50,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         w.isMovableByWindowBackground = true
         w.backgroundColor = .clear
         w.isOpaque = false
-        w.minSize = NSSize(width: 820, height: 540)
+        w.minSize = NSSize(width: 830, height: 540)
 
         let host = NSHostingView(rootView: SettingsView())
         host.frame = NSRect(origin: .zero, size: size)

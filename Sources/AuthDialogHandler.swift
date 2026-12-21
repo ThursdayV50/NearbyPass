@@ -47,7 +47,11 @@ final class AuthDialogHandler {
 
     private static let skipContainerRoles: Set<String> = ["AXTable", "AXOutline", "AXWebArea"]
 
-    private var timer: Timer?
+    private let scanQueue = DispatchQueue(label: "com.lcg.nearbypass.auth-scan", qos: .utility)
+    private var scanTimer: DispatchSourceTimer?
+    private var scanInFlight = false
+    private var scanTickCount = 0
+    private var hostCache: [pid_t: AuthHost?] = [:]
     private var handled: [(target: Target, prompt: Prompt)] = []
     private var cooldownUntil: Date?
     private(set) var busy = false
@@ -55,12 +59,15 @@ final class AuthDialogHandler {
     private init() {}
 
     func start() {
-        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
-            self?.tick()
+        guard scanTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: scanQueue)
+        timer.schedule(deadline: .now() + 0.5, repeating: .milliseconds(500), leeway: .milliseconds(150))
+        timer.setEventHandler { [weak self] in
+            self?.scanFromBackground()
         }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-        Log.info("授权弹窗监听已启用（冷却 \(Int(Settings.shared.authCooldown)) 秒）")
+        timer.resume()
+        scanTimer = timer
+        Log.info("授权弹窗监听已启用（后台扫描 · 冷却 \(Int(Settings.shared.authCooldown)) 秒）")
     }
 
     private var canFill: Bool {
@@ -70,31 +77,82 @@ final class AuthDialogHandler {
             && PresenceMonitor.shared.signalPresence == .present
     }
 
-    private func tick() {
-        guard canFill, !busy, !ConfirmPanel.shared.isPresenting,
-              cooldownUntil.map({ Date() >= $0 }) ?? true else { return }
+    /// 在后台串行队列执行窗口枚举与跨进程 AX 扫描，绝不阻塞主线程（拖动窗口零卡顿）
+    private func scanFromBackground() {
+        guard !scanInFlight else { return }
+        scanInFlight = true
 
-        let targets = Self.authTargets()
+        // 主线程快速读一次轻量开关状态（纯内存属性，耗时微秒级）
+        var shouldScan = false
+        var hasHandled = false
+        DispatchQueue.main.sync {
+            shouldScan = self.canFill
+                && !self.busy
+                && !ConfirmPanel.shared.isPresenting
+                && (self.cooldownUntil.map { Date() >= $0 } ?? true)
+            hasHandled = !self.handled.isEmpty
+        }
+
+        guard shouldScan else {
+            if !hasHandled {
+                scanInFlight = false
+                return
+            }
+            scanInFlight = false
+            return
+        }
+
+        scanTickCount &+= 1
+        let includeLargeRootScan = (scanTickCount % 2 == 0)
+        let targets = collectAuthTargets(includeLargeRootScan: includeLargeRootScan)
+
+        // 无可见认证目标且无历史记录时，连主线程都不用唤醒
+        if targets.isEmpty && !hasHandled {
+            scanInFlight = false
+            return
+        }
+
+        // 预先在后台线程计算好锚点区域，避免主线程做 AX.all 聚类
+        let prepared: [(target: Target, prompt: Prompt, anchor: CGRect, tight: Bool)] = targets.map { t, p in
+            let info = Self.anchorBounds(for: t, prompt: p)
+            return (t, p, info.bounds, info.tight)
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            defer { self.scanQueue.async { self.scanInFlight = false } }
+            self.handleScannedTargets(prepared)
+        }
+    }
+
+    private func handleScannedTargets(_ targets: [(target: Target, prompt: Prompt, anchor: CGRect, tight: Bool)]) {
         handled.removeAll { previous in
             !targets.contains { previous.target.matches($0.target) && previous.prompt.matches($0.prompt) }
         }
-        guard let (target, prompt) = targets.first(where: { target, prompt in
-            !handled.contains { $0.target.matches(target) && $0.prompt.matches(prompt) }
+        guard canFill, !busy,
+              !ConfirmPanel.shared.isPresenting,
+              cooldownUntil.map({ Date() >= $0 }) ?? true else { return }
+
+        guard let match = targets.first(where: { item in
+            !handled.contains { $0.target.matches(item.target) && $0.prompt.matches(item.prompt) }
         }), KeychainStore.shared.hasPassword() else { return }
+
+        let target = match.target
+        let prompt = match.prompt
         handled.append((target, prompt))
 
         let presence = PresenceMonitor.shared
         let primary = Settings.shared.primaryDeviceID
         let name = primary.map(presence.displayName) ?? "信任设备在附近"
         let rssi = primary.flatMap(presence.liveRSSI) ?? presence.bestTrustedRSSI() ?? 0
-        let anchorInfo = Self.anchorBounds(for: target, prompt: prompt)
+
         Log.info("检测到认证提示（\(target.host)），等待用户确认")
         ConfirmPanel.shared.show(
             device: name,
             rssi: rssi,
             reason: target.host.confirmReason,
-            anchor: anchorInfo.bounds,
-            tightAnchor: anchorInfo.tight,
+            anchor: match.anchor,
+            tightAnchor: match.tight,
             isTargetActive: { Self.currentPrompt(for: target)?.matches(prompt) == true }
         ) { [weak self] in
             self?.fill(target, approved: prompt)
@@ -188,12 +246,15 @@ final class AuthDialogHandler {
     }
 
     private static func executablePath(for pid: pid_t) -> String? {
-        if let path = NSRunningApplication(processIdentifier: pid)?.executableURL?.path, !path.isEmpty {
-            return path
-        }
+        // proc_pidpath 为纯内核系统调用，线程安全且比实例化 NSRunningApplication 快一个数量级
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
-        return String(cString: path)
+        if proc_pidpath(pid, &path, UInt32(path.count)) > 0 {
+            return String(cString: path)
+        }
+        if let appPath = NSRunningApplication(processIdentifier: pid)?.executableURL?.path, !appPath.isEmpty {
+            return appPath
+        }
+        return nil
     }
 
     private static func host(_ pid: pid_t) -> AuthHost? {
@@ -201,16 +262,32 @@ final class AuthDialogHandler {
         return AuthHost(executablePath: path)
     }
 
-    private static func authTargets() -> [(target: Target, prompt: Prompt)] {
-        let visible = visibleWindows()
+    private func cachedHost(_ pid: pid_t) -> AuthHost? {
+        if let entry = hostCache[pid] { return entry }
+        let resolved = Self.host(pid)
+        hostCache[pid] = resolved
+        return resolved
+    }
+
+    private func collectAuthTargets(includeLargeRootScan: Bool) -> [(target: Target, prompt: Prompt)] {
+        let visible = Self.visibleWindows()
         let byPID = Dictionary(grouping: visible, by: \.pid)
+        let alivePIDs = Set(byPID.keys)
+        if hostCache.count > alivePIDs.count + 16 {
+            hostCache = hostCache.filter { alivePIDs.contains($0.key) }
+        }
         var seen: Set<pid_t> = []
         var targets: [(Target, Prompt)] = []
         for entry in visible where seen.insert(entry.pid).inserted {
             let pid = entry.pid
-            guard let host = host(pid) else { continue }
+            guard let host = cachedHost(pid) else { continue }
             let pidWindows = byPID[pid] ?? []
-            targets.append(contentsOf: promptsForPID(pid, host: host, visibleWindows: pidWindows))
+            targets.append(contentsOf: Self.promptsForPID(
+                pid,
+                host: host,
+                visibleWindows: pidWindows,
+                includeLargeRootScan: includeLargeRootScan
+            ))
         }
         return targets
     }
@@ -218,7 +295,8 @@ final class AuthDialogHandler {
     private static func promptsForPID(
         _ pid: pid_t,
         host: AuthHost,
-        visibleWindows: [VisibleWindow]
+        visibleWindows: [VisibleWindow],
+        includeLargeRootScan: Bool = true
     ) -> [(target: Target, prompt: Prompt)] {
         let qualified = visibleWindows.filter { w in
             host.allowsCompactSurface
@@ -252,6 +330,12 @@ final class AuthDialogHandler {
                 }
             }
             if !foundOverlayPrompt {
+                // 系统设置大主窗在没有附着 Sheet 时只需隔一拍（1 秒）扫一次内嵌认证页，显著降低跨进程 AX 负载
+                let isLargeSystemSettingsRoot = host == .systemSettings
+                    && bounds.width > 560 && bounds.height > 540
+                if isLargeSystemSettingsRoot && !includeLargeRootScan {
+                    continue
+                }
                 let target = Target(
                     host: host,
                     pid: pid,
@@ -382,7 +466,7 @@ final class AuthDialogHandler {
             return
         }
         // 系统在切换「触控 ID → 密码」时可能替换整张 Sheet 或弹出新窗口，重新扫描同进程或关联认证宿主
-        let fresh = Self.authTargets()
+        let fresh = collectAuthTargets(includeLargeRootScan: true)
         if let match = fresh.first(where: { candidate, prompt in
             guard case .password = prompt else { return false }
             if candidate.pid == target.pid { return true }
@@ -475,46 +559,65 @@ final class AuthDialogHandler {
         allowFocusRetry: Bool
     ) {
         let userTyped = AX.fieldHasText(field)
-        if !userTyped {
-            guard var password = KeychainStore.shared.load(), !password.isEmpty else {
-                if KeychainStore.shared.lastStatus == errSecInteractionNotAllowed {
-                    Log.error("钥匙串拒绝读取密码，放弃填写")
-                    finish("钥匙串拒绝读取密码，请先在提示中允许访问")
-                } else {
-                    Log.error("密码为空，放弃填写")
-                    finish("请先设置登录密码")
-                }
-                return
-            }
-            defer { KeychainStore.zeroString(&password) }
-
-            let setErr = AX.setValue(field, password)
-            // 部分 SwiftUI / RemoteView 安全框对 AX.setValue 返回 .success 但实际字数为 0
-            let populated = (setErr == .success) && (AX.characterCount(field) != 0)
-            if !populated {
-                if !Self.isFocused(field) {
-                    if allowFocusRetry {
-                        activateAndWaitForFocus(
-                            on: field,
-                            submit: submit,
-                            target: target,
-                            clickedFallback: false,
-                            deadline: Date().addingTimeInterval(1.2)
-                        )
-                        return
-                    }
-                    fail("无法聚焦这个认证窗口，请手动输入")
-                    return
-                }
-                guard Injector.shared.typeText(password, perCharDelayMS: 12, whileFocused: {
-                    Self.isFocused(field)
-                }) else {
-                    fail("无法写入这个认证窗口，请手动输入")
-                    return
-                }
-            }
+        if userTyped {
+            completeSubmission(to: field, submit: submit, target: target, userTyped: true)
+            return
         }
 
+        // 在后台线程读钥匙串，绝不在主线程同步阻塞 SecItemCopyMatching（避免钥匙串弹窗导致界面卡死）
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let loaded = KeychainStore.shared.load()
+            let status = KeychainStore.shared.lastStatus
+            DispatchQueue.main.async {
+                guard let self, self.busy else { return }
+                guard var password = loaded, !password.isEmpty else {
+                    if status == errSecInteractionNotAllowed {
+                        Log.error("钥匙串拒绝读取密码，放弃填写")
+                        self.finish("钥匙串拒绝读取密码，请先在提示中允许访问")
+                    } else {
+                        Log.error("密码为空，放弃填写")
+                        self.finish("请先设置登录密码")
+                    }
+                    return
+                }
+                defer { KeychainStore.zeroString(&password) }
+
+                let setErr = AX.setValue(field, password)
+                // 部分 SwiftUI / RemoteView 安全框对 AX.setValue 返回 .success 但实际字数为 0
+                let populated = (setErr == .success) && (AX.characterCount(field) != 0)
+                if !populated {
+                    if !Self.isFocused(field) {
+                        if allowFocusRetry {
+                            self.activateAndWaitForFocus(
+                                on: field,
+                                submit: submit,
+                                target: target,
+                                clickedFallback: false,
+                                deadline: Date().addingTimeInterval(1.2)
+                            )
+                            return
+                        }
+                        self.fail("无法聚焦这个认证窗口，请手动输入")
+                        return
+                    }
+                    guard Injector.shared.typeText(password, perCharDelayMS: 12, whileFocused: {
+                        Self.isFocused(field)
+                    }) else {
+                        self.fail("无法写入这个认证窗口，请手动输入")
+                        return
+                    }
+                }
+                self.completeSubmission(to: field, submit: submit, target: target, userTyped: false)
+            }
+        }
+    }
+
+    private func completeSubmission(
+        to field: AXUIElement,
+        submit: AXUIElement?,
+        target: Target,
+        userTyped: Bool
+    ) {
         let pressed = submit.map { AX.press($0) == .success } ?? false
         if !pressed {
             guard !userTyped else {

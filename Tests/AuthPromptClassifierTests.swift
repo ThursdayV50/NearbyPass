@@ -191,6 +191,37 @@ struct AuthPromptClassifierTests {
         precondition(AuthPromptClassifier.classify(context: sysDialogCtx, elements: adminPrompt)
             == .password(fieldIndex: 1, submitIndex: 2))
 
+        // 12. 严禁接管 NearbyPass 自己访问钥匙串的弹窗（否则去读钥匙串会导致主线程死锁）
+        let ownKeychainCtx = AuthScopeContext(
+            host: .authorizationAgent, isWindowRoot: true, isSheetOrPopover: false,
+            isDialogOrModal: true, bounds: CGRect(x: 0, y: 0, width: 420, height: 220)
+        )
+        let ownKeychainPromptZH = [
+            text(0, "NearbyPass 想要访问你的钥匙串中的密钥 “NearbyPass 登录密码”。"),
+            text(1, "若要给予许可，请输入“登录”钥匙串的密码。"),
+            secure(2),
+            button(3, "始终允许"),
+            button(4, "拒绝"),
+            button(5, "允许"),
+        ]
+        precondition(AuthPromptClassifier.classify(context: ownKeychainCtx, elements: ownKeychainPromptZH) == nil)
+
+        let ownKeychainPromptEN = [
+            text(0, "NearbyPass wants to access key \"NearbyPass\" in your keychain."),
+            secure(1),
+            button(2, "Allow"),
+        ]
+        precondition(AuthPromptClassifier.classify(context: ownKeychainCtx, elements: ownKeychainPromptEN) == nil)
+
+        // 其他软件访问钥匙串仍正常放行
+        let otherKeychainPrompt = [
+            text(0, "Chrome 想要访问你的钥匙串中的密钥 “Chrome Safe Storage”。"),
+            secure(1),
+            button(2, "允许"),
+        ]
+        precondition(AuthPromptClassifier.classify(context: ownKeychainCtx, elements: otherKeychainPrompt)
+            == .password(fieldIndex: 1, submitIndex: 2))
+
         print("认证弹窗与苹果密码 App 分类测试全部通过")
     }
 }
